@@ -53,7 +53,8 @@ export function feishuResource(resource: string) {
   }
   return { triggerId: match[1]!, section: match[2]!, cursor: match[3] ? decodeURIComponent(match[3]) : undefined }
 }
-async function sourceOf(commands: Commands, ref: FeishuRef) {
+/** Reads native message relationships from Feishu; shortcut-rendered messages may omit their root or parent. */
+export async function sourceOf(commands: Commands, ref: FeishuRef) {
   const id = messageId.parse(ref.messageId)
   // Use the raw mget endpoint to read parent/root IDs without triggering CLI thread expansion.
   const params = JSON.stringify({ message_ids: [id] })
@@ -65,6 +66,19 @@ async function sourceOf(commands: Commands, ref: FeishuRef) {
   if (ref.sharedRoot && source.message_id !== ref.sharedRoot && source.root_id && source.root_id !== ref.sharedRoot)
     throw new Error('Feishu source does not belong to the bound topic')
   return source
+}
+
+/** Resolves the original topic root from Feishu's native, chronologically ordered topic container. */
+export async function nativeTopicRoot(commands: Commands, chatId: string, threadId: string): Promise<string> {
+  const params = JSON.stringify({ container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeAsc', page_size: 1 })
+  const result = z.object({ items: z.array(sourceSchema.extend({ thread_message_position: z.coerce.number().int().optional() })) })
+    .parse(await commands.lark(['api', 'GET', '/open-apis/im/v1/messages', '--params', params]))
+  const first = result.items[0]
+  if (!first || first.chat_id !== chatId || first.thread_id !== threadId) throw new Error('Feishu did not confirm the native topic root')
+  if (first.root_id) return first.root_id
+  if (first.deleted || first.parent_id || (first.thread_message_position !== undefined && first.thread_message_position !== -1))
+    throw new Error('Feishu returned a reply without its native root ID')
+  return first.message_id
 }
 
 export interface FeishuPage<M> { status: string; thread_id?: string; messages: M[]; next_resource: string | null; skipped?: number }

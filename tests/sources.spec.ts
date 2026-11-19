@@ -5,7 +5,7 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads, routedFeishuKind } from '../src/sources/feishu.ts'
 import { SharedFeishuRouting } from '../src/sources/feishu-routing.ts'
-import { refreshChatNames, runFeishu } from '../src/sources/feishu-loops.ts'
+import { refreshChatNames, routeSharedEvent, runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
@@ -25,6 +25,36 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const MEMBER = 'ou_alice'
+it('recovers the native root when an addressed reply naming another repository arrives before a thread-only root', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-native-'))
+  const chat = 'oc_shared', thread = 'omt_first'
+  const route = new SharedFeishuRouting(join(dir, 'routing.sqlite'), { chatId: chat, since: '2026-01-01T00:00:00Z',
+    projects: ['acme/widgets', 'acme/other'].map(repository => ({ repository, allowedUsers: [MEMBER] })) })
+  const event = (message: string, text: string) => feishuTrigger({ message_id: message, chat_id: chat, chat_type: 'group',
+    create_time: String(Date.now()), sender_id: MEMBER, sender_type: 'user', content: text, mentions: [{ id: 'ou_bot' }],
+    thread_id: thread }, 'ou_bot', 'cli_bot')!
+  const root = event('om_original', 'widgets README'), follow = event('om_follow', 'other: 继续这个话题')
+  const native = (message: string) => ({ message_id: message, chat_id: chat, thread_id: thread })
+  const reads = vi.spyOn(h.commands, 'lark')
+  try {
+    reads.mockResolvedValueOnce({ items: [{ ...native('om_follow'), root_id: 'om_original' }] })
+    await routeSharedEvent(h.commands, route, follow)
+    expect(route.pending('acme/other')).toEqual([])
+    reads.mockResolvedValueOnce({ items: [native('om_original')] }).mockResolvedValueOnce({ items: [{ ...native('om_original'), thread_id: 'omt_unrelated' }] })
+    await expect(routeSharedEvent(h.commands, route, root)).rejects.toThrow('native topic root')
+    expect(route.pending('acme/widgets')).toEqual([])
+    reads.mockResolvedValueOnce({ items: [native('om_original')] })
+      .mockResolvedValueOnce({ items: [{ ...native('om_original'), thread_message_position: '-1' }] })
+    const replay = { ...root, meta: { ...root.meta, threadId: undefined } }
+    await routeSharedEvent(h.commands, route, replay)
+    expect(route.pending('acme/widgets').map(t => t.id)).toEqual([root.id, follow.id])
+    expect(route.pending('acme/other')).toEqual([])
+    expect(JSON.parse(reads.mock.calls.at(-1)![0].at(-1)!)).toMatchObject({ container_id_type: 'thread', container_id: thread,
+      sort_type: 'ByCreateTimeAsc', page_size: 1 })
+  } finally {
+    route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
 it('dispatches central history through the satellite inbox and restricts admissions, reads and outbound replies by project', async () => {
   const h = host()
   const dir = mkdtempSync(join(tmpdir(), 'feishu-routing-'))

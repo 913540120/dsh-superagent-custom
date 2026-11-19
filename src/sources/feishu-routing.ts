@@ -105,7 +105,8 @@ export class SharedFeishuRouting {
 
   private record(trigger: Trigger): { root: string | null; thread?: string } | undefined {
     const { chatId, projects } = this.config
-    const message = String(trigger.meta.messageId), root = id(trigger.meta.rootId), parent = id(trigger.meta.parentId), thread = id(trigger.meta.threadId)
+    const message = String(trigger.meta.messageId), root = id(trigger.meta.rootId), parent = id(trigger.meta.parentId)
+    const thread = id(trigger.meta.threadId) ?? this.deferredThread(chatId, message)
     const known = this.db.prepare(`SELECT rootId FROM feishu_message WHERE chatId=? AND messageId IN (?,?,?)
       UNION SELECT rootId FROM feishu_topic_alias WHERE chatId=? AND threadId=?`).all(chatId, message, root ?? null, parent ?? null, chatId, thread ?? null)
     // Conflicting native IDs never change ownership or introduce a second binding.
@@ -114,9 +115,14 @@ export class SharedFeishuRouting {
     if (!canonical) {
       const reply = Boolean((root && root !== message) || (parent && parent !== message))
       const project = !reply && trigger.addressed === 'mention' && explicitProject(trigger.text, projects)
-      if (reply || (thread && !project && root !== message)) {
+      // A new native thread ID alone does not tell whether this is its original message or a reply.
+      // Wait for Feishu to identify the actual root even when this message explicitly names another project.
+      if (reply || (thread && root !== message)) {
         this.db.prepare(`INSERT INTO feishu_deferred(chatId,messageId,rootId,parentId,threadId,at,payload,received)
-          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chatId,messageId) DO NOTHING`)
+          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chatId,messageId) DO UPDATE SET
+            rootId=COALESCE(feishu_deferred.rootId,excluded.rootId), parentId=COALESCE(feishu_deferred.parentId,excluded.parentId),
+            threadId=COALESCE(feishu_deferred.threadId,excluded.threadId),
+            payload=CASE WHEN feishu_deferred.rootId IS NULL AND excluded.rootId IS NOT NULL THEN excluded.payload ELSE feishu_deferred.payload END`)
           .run(chatId, message, root ?? null, parent ?? null, thread ?? null, trigger.at, JSON.stringify(trigger), Date.now())
         return
       }
@@ -131,7 +137,7 @@ export class SharedFeishuRouting {
     const addedThread = thread && this.db.prepare('INSERT OR IGNORE INTO feishu_topic_alias(chatId,threadId,rootId) VALUES (?,?,?)').run(chatId, thread, canonical).changes
     const normalized: Trigger = {
       ...trigger, ticketTopicRoot: feishuTriggerId(canonical), threads: [{ source: 'feishu', id: feishuThreadId(chatId, canonical, message) }],
-      meta: { ...trigger.meta, sharedFeishuRoot: canonical, ...(message !== canonical ? { rootId: canonical } : {}) },
+      meta: { ...trigger.meta, sharedFeishuRoot: canonical, ...(thread ? { threadId: thread } : {}), ...(message !== canonical ? { rootId: canonical } : {}) },
     }
     this.db.prepare(`INSERT INTO feishu_message(chatId,messageId,triggerId,rootId,payload) VALUES (?,?,?,?,?)
       ON CONFLICT(chatId,messageId) DO NOTHING`).run(chatId, message, trigger.id, canonical, JSON.stringify(normalized))
@@ -159,6 +165,11 @@ export class SharedFeishuRouting {
 
   hasTopic(chatId: string, threadId: string): boolean {
     return chatId === this.config.chatId && !!this.db.prepare('SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=?').get(chatId, threadId)
+  }
+
+  deferredThread(chatId: string, messageId: string): string | undefined {
+    if (chatId !== this.config.chatId) return
+    return id(this.db.prepare('SELECT threadId FROM feishu_deferred WHERE chatId=? AND messageId=?').get(chatId, messageId)?.threadId)
   }
 
   close(): void { this.db.close() }

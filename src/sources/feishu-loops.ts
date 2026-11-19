@@ -6,8 +6,8 @@ import { z } from 'zod'
 import { threadKey, type Thread, type Trigger } from '../core/index.ts'
 import { feishuChatLink } from './feishu-channel.ts'
 import type { FeishuBot } from '../deployment.ts'
-import { validItems, type Tally } from '../infra/commands.ts'
-import { readFeishu, type FeishuRef } from './feishu-read.ts'
+import { validItems, type Commands, type Tally } from '../infra/commands.ts'
+import { nativeTopicRoot, readFeishu, sourceOf, type FeishuRef } from './feishu-read.ts'
 import { feishuRef, feishuTime, feishuTrigger, HistoricalMessageSchema, historyEvent, HistoryPageSchema, SOURCE, topicEvent }
   from './feishu-trigger.ts'
 import { health, type SourceContext } from './host.ts'
@@ -141,7 +141,7 @@ async function consume(ctx: SourceContext, signal: AbortSignal, routing?: Shared
       const shared = routing && event?.chat_id === routing.config.chatId && event?.chat_type === 'group'
       if (!shared && !projectChatAllowed(config, event?.chat_id, event?.chat_type === 'p2p')) return
       const trigger = feishuTrigger(event, bot(ctx).botId, bot(ctx).appId)
-      if (trigger && shared) routing.route(trigger)
+      if (trigger && shared) await routeSharedEvent(ctx.commands.withSignal(signal), routing, trigger)
       else if (trigger) await receive(ctx, trigger, config, true)
     }).catch(error => { ctx.report('feishu', { state: 'error', detail: String(error) }) })
   })
@@ -152,6 +152,23 @@ async function consume(ctx: SourceContext, signal: AbortSignal, routing?: Shared
       child.once('close', (code) => signal.aborted ? resolve() : reject(exited(code)))
     })
   } finally { clearTimeout(timeout); signal.removeEventListener('abort', stop); stdout.close(); stderr.close(); await chain }
+}
+
+/** A reply can arrive before its topic root. Persist it before retrieving native IDs; root-only history retries a failed lookup. */
+export async function routeSharedEvent(commands: Commands, routing: SharedFeishuRouting, trigger: Trigger): Promise<void> {
+  routing.route(trigger)
+  const { chatId, rootId, parentId } = trigger.meta
+  if (!trigger.human || chatId !== routing.config.chatId || rootId || parentId || Date.parse(trigger.at) < Date.parse(routing.config.since)
+    || !routing.config.projects.some(project => project.allowedUsers.includes(trigger.actor.id))) return
+  const ref = feishuRef(trigger)
+  if (!ref) return
+  const threadId = trigger.meta.threadId || routing.deferredThread(ref.chatId, ref.messageId)
+  if (typeof threadId !== 'string' || routing.hasTopic(ref.chatId, threadId)) return
+  const native = await sourceOf(commands, ref)
+  if (native.thread_id && native.thread_id !== threadId) throw new Error('Native Feishu message does not match the received thread')
+  const root = native.root_id || await nativeTopicRoot(commands, ref.chatId, threadId)
+  if (root === ref.messageId && native.parent_id && native.parent_id !== root) throw new Error('Native Feishu topic root has a conflicting parent')
+  routing.route({ ...trigger, meta: { ...trigger.meta, rootId: root, threadId, ...(native.parent_id ? { parentId: native.parent_id } : {}) } })
 }
 
 /** Refreshes the map of joined chats (`chat_id -> name`); throws on failure so the previously stored list remains intact. */
@@ -232,7 +249,8 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
       if (signal.aborted) throw signal.reason
       const seconds = (time: string) => String(Math.floor(Date.parse(time) / 1000))
       const parameters = { container_id_type: kind, container_id: id, start_time: seconds(since), end_time: seconds(until),
-        sort_type: 'ByCreateTimeAsc', page_size: 50, ...(page ? { page_token: page } : {}) }
+        sort_type: 'ByCreateTimeAsc', page_size: 50, ...(shared && kind === 'chat' ? { only_thread_root_messages: 'true' } : {}),
+        ...(page ? { page_token: page } : {}) }
       const request = ['api', 'GET', '/open-apis/im/v1/messages', '--params', JSON.stringify(parameters)]
       const result = HistoryPageSchema.parse(await commands.lark(request))
       for (const message of validItems(HistoricalMessageSchema, result.items, tally)) {
@@ -241,7 +259,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
         if (message.deleted) continue
         const at = feishuTime(message.create_time)
         const trigger = feishuTrigger(historyEvent(message, chatId, direct), bot(ctx).botId, bot(ctx).appId)
-        if (trigger && shared) routing.route(trigger)
+        if (trigger && shared) await routeSharedEvent(commands, routing, trigger)
         else if (trigger) await receive(ctx, trigger)
         if (message.thread_id && (!shared || routing.hasTopic(chatId, message.thread_id))
           && !(Date.parse(topics[message.thread_id] ?? '') >= Date.parse(at))) topics[message.thread_id] = at
