@@ -12,6 +12,7 @@ Environment=HOME=/home/superagent
 Environment=DSH_HOME=/home/superagent/.dsh
 Environment=PATH=/home/superagent/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=DSH_SUPERAGENT_MANAGED_PROJECTS=1
+Environment=DSH_SUPERAGENT_WORKER_POOL=/home/superagent/.dsh/project-manager/worker-pool.sqlite
 Environment=DSH_SUPERAGENT_FEISHU_INGRESS=off
 ExecStart=/usr/bin/flock --shared --no-fork /run/superagent-repository-switch.lock /usr/local/bin/dsh --profile superagent --patch /home/superagent/.dsh/project-manager/instances/%i/runtime.yml --no-open
 Restart=on-failure

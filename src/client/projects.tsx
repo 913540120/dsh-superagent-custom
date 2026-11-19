@@ -59,6 +59,9 @@ export function ProjectsPage() {
         <span className="dt-row-actions"><Button variant="outline" disabled={locked} onClick={() => setAdding(value => !value)}>
           {t(adding ? 'cancel' : 'projectRegister')}</Button></span>
       </div>
+      {data?.globalWorkers && !projects.error && <p className="dt-row-meta">
+        {t('globalWorkerLoad', { running: data.globalWorkers.running, limit: data.globalWorkers.limit, queued: data.globalWorkers.queued })}
+      </p>}
       {!data && !projects.error && <p className="dt-hint">{t('loading')}</p>}
       {data?.projects.length === 0 && <p className="dt-hint">{t('projectNone')}</p>}
       <ul className="dt-list">{data?.projects.map(project => <li className="dt-row" key={project.repositoryId}>

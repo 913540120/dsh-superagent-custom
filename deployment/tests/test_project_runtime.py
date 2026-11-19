@@ -1,4 +1,6 @@
 from pathlib import Path
+from contextlib import closing
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -31,6 +33,18 @@ class ParallelProjects(unittest.TestCase):
         self.assertEqual({k: v["wanted"] for k, v in reopened.runtimes().items()}, {"10": 0, "20": 1})
         with self.assertRaises(ValueError):
             reopened.reserve_port("../bad")
+
+    def test_machine_pool_snapshot_is_read_only_and_unknown_until_initialized(self):
+        path = self.base / "pool.sqlite"
+        with patch.object(manager, "WORKER_POOL", str(path)), patch.object(manager.time, "time", return_value=100):
+            self.assertIsNone(manager.global_workers())
+            self.assertFalse(path.exists())
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE worker_slot(slot INTEGER, seen INTEGER)")
+                db.executemany("INSERT INTO worker_slot VALUES (?,?)", [(1, 0), (2, 0), (None, 0), (None, 99_000)])
+                db.commit()
+                self.assertEqual(manager.global_workers(), {"limit": 2, "running": 2, "queued": 1})
+                self.assertEqual(db.execute("SELECT count(*) FROM worker_slot").fetchone()[0], 4)
 
     def test_existing_history_seed_is_per_project_and_never_repeated(self):
         state = self.base / "state"

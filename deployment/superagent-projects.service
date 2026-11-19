@@ -6,6 +6,7 @@ After=superagent-projects.socket
 [Service]
 Type=simple
 WorkingDirectory=/
+Environment=DSH_SUPERAGENT_WORKER_POOL=/home/superagent/.dsh/project-manager/worker-pool.sqlite
 ExecStart=/usr/bin/python3 -EsB /usr/local/lib/superagent-projects/project_service.py
 UMask=0077
 NoNewPrivileges=yes

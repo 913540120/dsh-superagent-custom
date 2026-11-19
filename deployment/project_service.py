@@ -21,6 +21,25 @@ from repository_state import check_group_history, check_pair, never_bound, proje
 REGISTRY = switch.HOME / ".dsh/project-manager/registry.sqlite"
 LOCK = Path("/run/superagent-repository-switch.lock")
 MUTATIONS = threading.Lock()
+# Read the installed unit's path before the unprivileged controller clears its environment.
+WORKER_POOL = os.environ.get("DSH_SUPERAGENT_WORKER_POOL")
+
+
+def global_workers():
+    if not WORKER_POOL:
+        return None
+    path = Path(WORKER_POOL)
+    if not path.is_absolute():
+        return None
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            # An abandoned waiter's eligibility expires after 45s; an occupied seat has no time-based expiry.
+            running, queued = db.execute("""SELECT count(slot),
+                count(CASE WHEN slot IS NULL AND seen >= ? THEN 1 END)
+                FROM worker_slot""", (int(time.time() * 1000) - 45_000,)).fetchone()
+        return {"limit": 2, "running": running, "queued": queued}
+    except sqlite3.Error:
+        return None
 
 
 class Conflict(ValueError):
@@ -234,7 +253,11 @@ class Controller:
             elif main or (record and record["wanted"]):
                 info.update(status="failed", error="项目运行实例未就绪，稍后可重试。")
             projects.append({**project, "runtime": info})
-        return {"mode": "parallel", "current": current, "projects": projects, "operation": operation}
+        result = {"mode": "parallel", "current": current, "projects": projects, "operation": operation}
+        workers = global_workers()
+        if workers is not None:
+            result["globalWorkers"] = workers
+        return result
 
     def register(self, repository, chat_id):
         if not switch.valid_slug(repository) or not valid_chat(chat_id):

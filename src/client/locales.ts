@@ -107,6 +107,8 @@ const TEXT = {
   projectView: ['查看项目', 'View project'],
   projectEnable: ['启动项目', 'Start project'],
   projectProcessing: ['管理接单', 'Manage processing'],
+  globalWorkerLoad: ['整机 Worker 已占用 {running} / {limit}，等待名额 {queued}', 'Server worker slots in use {running} / {limit}, waiting {queued}'],
+  projectWorkerLimit: ['本项目并行工单数', 'Concurrent tickets for this project'],
   projectRegisterOnly: ['保存项目', 'Save project'],
   projectOnline: ['在线', 'Online'],
   projectOffline: ['离线', 'Offline'],

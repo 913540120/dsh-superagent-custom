@@ -45,7 +45,7 @@ it('keeps a switch refusal visible after reopening Projects', async () => {
 
 it('views another online project and its stored sessions without restarting or mutating either project', async () => {
   const primary = server.setup.accounts!.repository
-  server.projects = { mode: 'parallel', current: primary, operation: null, projects: [
+  server.projects = { mode: 'parallel', current: primary, operation: null, globalWorkers: { limit: 2, running: 2, queued: 1 }, projects: [
     { repository: primary, repositoryId: '1', chatId: 'oc_one', chatName: 'Dev',
       runtime: { status: 'online', primary: true, port: 3082, paused: false } },
     { repository: 'owner/second', repositoryId: '2', chatId: 'oc_two', chatName: 'Other',
@@ -54,6 +54,7 @@ it('views another online project and its stored sessions without restarting or m
   await mount()
   await click('项目')
   const history = [...document.querySelectorAll<HTMLButtonElement>('button')].filter(button => button.textContent === '查看历史工单')
+  expect(text()).toContain('整机 Worker 已占用 2 / 2，等待名额 1')
   await click(history[1]!)
   expect(server.requests).toContainEqual({ method: 'GET', path: 'tickets?state=ended&limit=20', projectId: '2' })
   await click('打开主 Session')

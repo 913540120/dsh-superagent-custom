@@ -24,7 +24,13 @@ export interface Project extends ProjectChat {
   runtime?: { status: 'online' | 'offline' | 'starting' | 'failed'; port: number | null; primary: boolean; paused: boolean | null; error?: string }
 }
 export interface ProjectOperation { id: string; repository: string; status: 'running' | 'succeeded' | 'failed'; error?: string }
-export interface ProjectList { mode?: 'parallel'; current: string | null; projects: Project[]; operation: ProjectOperation | null }
+export interface ProjectList {
+  mode?: 'parallel'
+  current: string | null
+  projects: Project[]
+  operation: ProjectOperation | null
+  globalWorkers?: { limit: number; running: number; queued: number }
+}
 export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   github: ['repository', 'cli'], feishu: ['cli', 'chats', 'directMessages', 'otherChats'],
 }
