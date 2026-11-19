@@ -56,6 +56,7 @@ function ownerAlive(owner: Owner, self: Owner): boolean {
   } catch (error) { return !gone(error) }
 }
 
+/** Shares two worker slots across project hosts and queues waiting tickets in SQLite. */
 export class GlobalWorkerPool {
   private readonly db: DatabaseSync
   private readonly ownerId = randomUUID()
