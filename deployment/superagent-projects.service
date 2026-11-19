@@ -1,5 +1,5 @@
 [Unit]
-Description=SuperAgent project registry and repository switch controller
+Description=SuperAgent project registry and runtime controller
 Requires=superagent-projects.socket
 After=superagent-projects.socket
 
@@ -18,3 +18,6 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 Restart=on-failure
 RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -6,7 +6,7 @@ export const projectManagementEnabled = () => process.env.DSH_SUPERAGENT_MANAGED
 const socketPath = '/run/superagent-projects.sock'
 const endpoints = {
   'GET projects': '/projects', 'GET projects/chats': '/chats',
-  'POST projects/register': '/projects/register', 'POST projects/switch': '/projects/switch',
+  'POST projects/register': '/projects/register', 'POST projects/switch': '/projects/switch', 'POST projects/enable': '/projects/enable',
 } as const
 const repository = z.string().max(140).regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/)
 const select = z.object({ repository }).strict()
@@ -17,11 +17,11 @@ export class ProjectControllerError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
 }
 
-/** Only these four operations reach the external service. The browser cannot choose a socket, URL, or shell command. */
+/** Only registered operations reach the controller. Clients supply data, never a socket, port or command. */
 export async function controllerRequest<K extends keyof typeof endpoints>(route: K, value?: unknown): Promise<ApiResponse<K>> {
   if (!projectManagementEnabled()) throw new ProjectControllerError(404, 'Project management is disabled on this deployment.')
   const body = route === 'POST projects/register' ? JSON.stringify(register.parse(value))
-    : route === 'POST projects/switch' ? JSON.stringify(select.parse(value)) : undefined
+    : route.startsWith('POST ') ? JSON.stringify(select.parse(value)) : undefined
   return new Promise((resolve, reject) => {
     const fail = () => reject(new ProjectControllerError(503, 'Project controller unavailable.'))
     const req = request({ socketPath, path: endpoints[route], method: body ? 'POST' : 'GET',

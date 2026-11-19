@@ -90,6 +90,21 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
 }
 const bare = (reads: string[]) => reads.map(path => path.split('?')[0])
 describe('feishu source', () => {
+  it('keeps the Feishu source and history cursors when another instance owns ingress', async () => {
+    vi.stubEnv('DSH_SUPERAGENT_FEISHU_INGRESS', 'off')
+    const h = host()
+    try {
+      const cursor = KV.feishu.history('oc_team')
+      h.state.set(cursor, '2026-09-01T00:00:00Z')
+      const read = vi.spyOn(h.commands, 'withSignal')
+      await runFeishu(h, new AbortController().signal)
+      expect(h.sources.instance('feishu')?.enabled).toBe(true)
+      expect(h.health).toMatchObject({ feishu: { state: 'paused', code: 'feishuIngressOff' }, history: { code: 'feishuIngressOff' } })
+      expect(h.state.get(cursor)).toBe('2026-09-01T00:00:00Z')
+      expect(read).not.toHaveBeenCalled()
+      expect(h.receive).not.toHaveBeenCalled()
+    } finally { h.store.close(); vi.unstubAllEnvs() }
+  })
   it('registers its kind without a bot, and names on its health what setup still needs', async () => {
     const run = async (overrides: Partial<SourceContextDeps>) => {
       // The fixture's registry already holds the kind; this one starts empty so the plugin's registration shows.

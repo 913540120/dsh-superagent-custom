@@ -18,9 +18,13 @@ interface Paged { offset?: number; limit?: number }
 type Delivery = 'injected' | 'pending'
 
 export interface ProjectChat { chatId: string; chatName: string }
-export interface Project extends ProjectChat { repository: string; repositoryId: string }
+export interface Project extends ProjectChat {
+  repository: string
+  repositoryId: string
+  runtime?: { status: 'online' | 'offline' | 'starting' | 'failed'; port: number | null; primary: boolean; paused: boolean | null; error?: string }
+}
 export interface ProjectOperation { id: string; repository: string; status: 'running' | 'succeeded' | 'failed'; error?: string }
-export interface ProjectList { current: string | null; projects: Project[]; operation: ProjectOperation | null }
+export interface ProjectList { mode?: 'parallel'; current: string | null; projects: Project[]; operation: ProjectOperation | null }
 export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   github: ['repository', 'cli'], feishu: ['cli', 'chats', 'directMessages', 'otherChats'],
 }
@@ -30,6 +34,9 @@ export interface Api {
   'GET projects/chats': { response: { chats: ProjectChat[] } }
   'POST projects/register': { body: { repository: string; chatId: string }; response: { project: Project } }
   'POST projects/switch': { body: { repository: string }; response: { operation: ProjectOperation } }
+  'POST projects/enable': { body: { repository: string }; response: { operation: ProjectOperation } }
+  'GET sessions/:id/history': { query?: { before?: number }; response: {
+    entries: { index: number; role: string; text: string }[]; before: number | null } }
   'GET state': { response: StateView }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }

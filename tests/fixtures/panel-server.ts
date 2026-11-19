@@ -95,7 +95,7 @@ export interface PanelServer {
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
-  requests: { path: string; method: string; body?: unknown }[]
+  requests: { path: string; method: string; body?: unknown; projectId?: string }[]
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
   misuse: string[]
   queued: Set<string>
@@ -299,7 +299,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST projects/register': { body: true, answer: ({ body }) => {
     const chat = server.chats?.find(item => item.chatId === body.chatId)
     if (!chat || !server.projects) return refuse(400, 'Chat not found')
-    const project = { ...chat, repository: body.repository, repositoryId: String(server.projects.projects.length + 1) }
+    const project = { ...chat, repository: body.repository, repositoryId: String(server.projects.projects.length + 1),
+      ...server.projects.mode === 'parallel' ? { runtime: { status: 'offline' as const, primary: false, port: null, paused: null } } : {} }
     server.projects.projects.push(project)
     return { project }
   } },
@@ -309,6 +310,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.projects.operation = operation
     return { operation }
   } },
+  'POST projects/enable': { body: true, answer: ({ body }) => {
+    const project = server.projects?.projects.find(item => item.repository === body.repository)
+    if (!project?.runtime) return refuse(404, 'Unknown project')
+    project.runtime.status = 'starting'
+    return { operation: { id: 'enable-123', repository: body.repository, status: 'running' } }
+  } },
+  'GET sessions/:id/history': { query: ['before'], answer: ({ params }) => ({
+    entries: [{ index: 0, role: 'assistant', text: `Saved transcript of ${params.id}` }], before: null,
+  }) },
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
@@ -457,7 +467,9 @@ export function usePanelServer(cleanup: () => void) {
       const path = address.pathname.replace('/orchestrator/api/', '')
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
-      server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
+      const projectId = new Headers(init?.headers).get('x-orchestrator-project')
+      server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...projectId ? { projectId } : {},
+        ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
       const answer = await run(route.key, route.params, address.searchParams, body)

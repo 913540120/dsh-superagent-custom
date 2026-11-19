@@ -10,17 +10,17 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from urllib.error import URLError
 
 import switch_repository as switch
-from repository_state import (
-    assert_idle, check_group_history, check_pair, never_bound, project_settings,
-    replace_state, repo_of, snapshot_config, validate_target,
-)
+import project_runtime as runtime
+from repository_state import check_group_history, check_pair, never_bound, project_settings, snapshot_config, validate_target
 
 REGISTRY = switch.HOME / ".dsh/project-manager/registry.sqlite"
 LOCK = Path("/run/superagent-repository-switch.lock")
+MUTATIONS = threading.Lock()
 
 
 class Conflict(ValueError):
@@ -83,6 +83,10 @@ class Registry:
                 CREATE TABLE IF NOT EXISTS operation (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, repository TEXT NOT NULL,
                     status TEXT NOT NULL, error TEXT, previousState TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS projectRuntime (
+                    repositoryId TEXT PRIMARY KEY REFERENCES projects(repositoryId),
+                    port INTEGER NOT NULL UNIQUE CHECK(port BETWEEN 39100 AND 39999),
+                    wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1)));
             """)
 
     @contextmanager
@@ -115,6 +119,28 @@ class Registry:
             if row is None:
                 raise ValueError("仓库尚未登记。")
             return dict(row)
+
+    def runtimes(self):
+        with self.db() as db:
+            return {row["repositoryId"]: dict(row) for row in db.execute("SELECT * FROM projectRuntime")}
+
+    def reserve_port(self, project_id):
+        runtime.numeric_id(project_id)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            found = db.execute("SELECT port FROM projectRuntime WHERE repositoryId=?", (project_id,)).fetchone()
+            if found:
+                return found["port"]
+            used = {row["port"] for row in db.execute("SELECT port FROM projectRuntime")}
+            for port in range(runtime.FIRST_PORT, runtime.LAST_PORT + 1):
+                if port not in used:
+                    db.execute("INSERT INTO projectRuntime(repositoryId,port) VALUES (?,?)", (project_id, port))
+                    return port
+        raise Conflict("当前可用实例端口已用完。")
+
+    def want(self, project_id):
+        with self.db() as db:
+            db.execute("UPDATE projectRuntime SET wanted=1 WHERE repositoryId=?", (project_id,))
 
     def begin(self, project, previous):
         with self.db() as db:
@@ -155,26 +181,18 @@ class Registry:
 
 @contextmanager
 def switch_lock():
-    import fcntl
-    with LOCK.open("rb") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Conflict("另一项切换正在进行。") from None
+    with MUTATIONS:
         yield
 
 
-def active_project(projects):
-    _, state = snapshot_config(switch.PROFILE)
-    repository = repo_of(state)
-    registered = next((p for p in projects if p["repository"].lower() == repository.lower()), None)
-    if registered:
-        target, clone, workspace = switch.locations(registered["repository"], int(registered["repositoryId"]))
-        if target != state:
-            return None
-        validate_target(state, repository, clone, workspace)
-        check_pair(project_settings(state), registered["chatId"], switch.LARK)
-    return repository if switch.matches(switch.state_api(), (state, repository)) else None
+def ready_view(port, state, repository):
+    try:
+        view = switch.state_api(port, timeout=1.5)
+        if switch.matches(view, (state, repository)):
+            return view
+    except (OSError, URLError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def safe_error(exc):
@@ -189,14 +207,34 @@ class Controller:
         self.registry = registry
         self.control = control
         self.launch = threading.Lock()
+        self.control_lock = threading.Lock()
 
     def status(self):
-        projects = self.registry.projects()
-        try:
-            current = active_project(projects)
-        except (OSError, URLError, ValueError, KeyError, sqlite3.Error):
-            current = None
-        return {"current": current, "projects": projects, "operation": self.registry.operation()}
+        primary = snapshot_config(switch.PROFILE)[1]
+        states = self.registry.runtimes()
+        operation = self.registry.operation()
+        current = None
+        projects = []
+        for project in self.registry.projects():
+            slug, project_id = project["repository"], project["repositoryId"]
+            state = switch.locations(slug, int(runtime.numeric_id(project_id)))[0]
+            main = state == primary
+            record = states.get(project_id)
+            port = runtime.PRIMARY_PORT if main else record["port"] if record else None
+            active = ready_view(port, state, slug) if port else None
+            info = {"primary": main, "port": None, "status": "offline", "paused": None}
+            if active is not None:
+                info.update(status="online", port=port, paused=active["paused"])
+                if main:
+                    current = slug
+            elif operation and operation["repository"] == slug and operation["status"] in ("running", "failed"):
+                info["status"] = "starting" if operation["status"] == "running" else "failed"
+                if operation.get("error"):
+                    info["error"] = operation["error"]
+            elif main or (record and record["wanted"]):
+                info.update(status="failed", error="项目运行实例未就绪，稍后可重试。")
+            projects.append({**project, "runtime": info})
+        return {"mode": "parallel", "current": current, "projects": projects, "operation": operation}
 
     def register(self, repository, chat_id):
         if not switch.valid_slug(repository) or not valid_chat(chat_id):
@@ -219,7 +257,7 @@ class Controller:
             raise ValueError("请输入 owner/repo 格式的仓库。")
         project = self.registry.project(repository)
         with self.launch:
-            operation, created = self.registry.begin(project, "")
+            operation, created = self.registry.begin(project, "parallel-enable")
             if created:
                 threading.Thread(target=self.work, args=(operation, project), daemon=True).start()
             return operation
@@ -227,54 +265,54 @@ class Controller:
     def work(self, operation, project):
         try:
             with switch_lock():
-                self.registry.remember_previous(operation["id"], snapshot_config(switch.PROFILE)[1])
-                inspect_chat(project["chatId"])
-                switch.run(project["repository"], False, self.control, binding=project)
+                self.ensure_runtime(project)
             self.registry.finish(operation["id"])
         except Exception as exc:
             self.registry.finish(operation["id"], safe_error(exc))
 
+    def ensure_runtime(self, project):
+        project_id = runtime.numeric_id(project["repositoryId"])
+        slug = project["repository"]
+        state = switch.locations(slug, int(project_id))[0]
+        primary = snapshot_config(switch.PROFILE)[1]
+        if state == primary:
+            if ready_view(runtime.PRIMARY_PORT, state, slug) is None:
+                raise ValueError("主服务未就绪，请检查其运行状态。")
+            return
+        port = self.registry.reserve_port(project_id)
+        if ready_view(port, state, slug) is not None:
+            self.registry.want(project_id)
+            return
+        runtime.prepare(project, port, primary)
+        self.registry.want(project_id)
+        with self.control_lock:
+            self.control.sendall(project_id.encode("ascii") + b"\n")
+            if self.control.recv(1) != b"1":
+                raise ValueError("项目实例启动失败，请检查对应的 systemd 服务。")
+        deadline = time.monotonic() + 140
+        while time.monotonic() < deadline:
+            if ready_view(port, state, slug) is not None:
+                return
+            time.sleep(1)
+        raise ValueError("项目实例未能在指定端口确认仓库、账号和状态目录。")
+
     def recover(self):
         operation = self.registry.operation(internal=True)
-        if not operation or operation["status"] != "running":
-            return
-        if not operation["previousState"]:
-            self.registry.finish(operation["id"], "服务在切换开始前中断，可以重新点击切换。")
-            return
-        try:
-            with switch_lock():
-                project = self.registry.project(operation["repository"])
-                previous = Path(operation["previousState"])
-                candidate, _, _ = switch.locations(project["repository"], int(project["repositoryId"]))
-                contents, current = snapshot_config(switch.PROFILE)
-                if current not in (previous, candidate):
-                    raise ValueError("切换中断后，运行配置已改为第三个项目，请核对面板。")
-                service = switch.Service(self.control, contents, project)
-                service.require_group = current == candidate
-                service.start()
-                if current != candidate:
-                    service.ready((current, repo_of(current)))
-                    raise ValueError("切换曾中断，原项目已恢复运行。")
+        pending = None
+        if operation and operation["status"] == "running":
+            if operation["previousState"] == "parallel-enable":
+                pending = self.registry.project(operation["repository"])
+                self.work(operation, pending)
+            else:
+                self.registry.finish(operation["id"], "旧版切仓已中断，请核实主项目后启用独立实例。")
+        states = self.registry.runtimes()
+        for project in self.registry.projects():
+            if project != pending and states.get(project["repositoryId"], {}).get("wanted"):
                 try:
-                    service.ready((current, repo_of(current)))
-                except Exception:
-                    if current == previous:
-                        raise
-                    # Never abandon a ticket that arrived just as the manager
-                    # was interrupted. Recheck under a stopped runtime.
-                    assert_idle(current)
-                    service.stop()
-                    try:
-                        assert_idle(current)
-                        replace_state(switch.PROFILE, contents, previous)
-                    finally:
-                        service.start()
-                    service.require_group = False
-                    service.ready((previous, repo_of(previous)))
-                    raise ValueError("切换曾中断，目标项目未就绪，原项目已恢复运行。")
-            self.registry.finish(operation["id"])
-        except Exception as exc:
-            self.registry.finish(operation["id"], safe_error(exc))
+                    with switch_lock():
+                        self.ensure_runtime(project)
+                except Exception as exc:
+                    print(f"Project {project['repositoryId']} recovery: {safe_error(exc)}", file=sys.stderr, flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -312,8 +350,10 @@ class Handler(BaseHTTPRequestHandler):
                 result, status = {"chats": list_chats()}, 200
             elif mutation and self.path == "/projects/register" and set(body) == {"repository", "chatId"}:
                 result, status = {"project": controller.register(body["repository"], body["chatId"])}, 200
-            elif mutation and self.path == "/projects/switch" and set(body) == {"repository"}:
+            elif mutation and self.path == "/projects/enable" and set(body) == {"repository"}:
                 result, status = {"operation": controller.start(body["repository"])}, 202
+            elif mutation and self.path == "/projects/switch":
+                raise Conflict("并行模式已启用。请选择查看项目或启用独立实例。")
             else:
                 result, status = {"error": "未知请求。"}, 404
         except Conflict as exc:
@@ -341,11 +381,12 @@ def serve(listener, control):
         server.socket.close()
         server.socket = listener
         server.controller = controller
-        controller.recover()
+        threading.Thread(target=controller.recover, daemon=True).start()
         server.serve_forever()
 
 
 def main():
+    import fcntl
     import pwd
     import stat
     if os.getuid() != 0 or os.getenv("LISTEN_FDS") != "1" or os.getenv("LISTEN_PID") != str(os.getpid()):
@@ -355,8 +396,8 @@ def main():
         raise SystemExit("Unexpected SuperAgent service identity.")
     account = pwd.getpwnam("superagent")
     os.umask(0o077)
-    # The parent opens a fixed root-owned lock in /run. Group read permits the
-    # unprivileged worker to take the same Linux flock as the existing SSH CLI.
+    # Holding a shared lease for the manager's lifetime fences the original
+    # v1 SSH helper (including already downloaded copies), which needs LOCK_EX.
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o640)
     try:
         entry = os.fstat(fd)
@@ -364,12 +405,15 @@ def main():
             raise SystemExit("Invalid repository switch lock.")
         os.fchown(fd, 0, account.pw_gid)
         os.fchmod(fd, 0o640)
-    finally:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BaseException:
         os.close(fd)
+        raise
     listener = socket.socket(fileno=3)
     parent, child = socket.socketpair()
     pid = os.fork()
     if pid == 0:
+        os.close(fd)
         parent.close()
         os.initgroups(account.pw_name, account.pw_gid)
         os.setgid(account.pw_gid)
@@ -383,18 +427,20 @@ def main():
         return 0
     child.close()
     listener.close()
-    # No HTTP, registry paths, subprocess arguments or platform data reach
-    # the privileged process. It accepts only these two single-byte operations.
-    with parent:
-        while verb := parent.recv(1):
-            if verb not in (b"S", b"T"):
+    # The privileged parent may only start numeric instances of a fixed
+    # root-owned unit. It never accepts a service name, path, or shell command.
+    with parent, parent.makefile("rb") as messages:
+        while line := messages.readline(21):
+            if not re.fullmatch(rb"[1-9][0-9]{0,18}\n", line):
                 break
-            action = "start" if verb == b"S" else "stop"
-            result = subprocess.run(["/usr/bin/systemctl", action, switch.UNIT], check=False)
+            instance = line[:-1].decode("ascii")
+            result = subprocess.run(["/usr/bin/systemctl", "start", "--no-block",
+                                     f"superagent-project@{instance}.service"], check=False)
             try:
                 parent.sendall(b"1" if result.returncode == 0 else b"0")
             except BrokenPipeError:
                 break
+    os.close(fd)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 
 

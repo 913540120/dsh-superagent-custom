@@ -16,8 +16,16 @@ import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './po
 import type { FeishuConfig } from './feishu.ts'
 import { projectChatAllowed } from './feishu-project.ts'
 
-export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
-  Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
+export async function runFeishu(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+  // A second project can retain its Feishu source, history and outbox without consuming bot-wide events.
+  if (process.env.DSH_SUPERAGENT_FEISHU_INGRESS === 'off') {
+    const paused = health('paused', 'feishuIngressOff')
+    ctx.report('feishu', paused)
+    ctx.report('history', paused)
+    return
+  }
+  await Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
+}
 const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
 const bot = (ctx: SourceContext): FeishuBot => {
   const resolved = ctx.deployment.feishu

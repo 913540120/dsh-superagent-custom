@@ -2,9 +2,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { request } from 'node:http'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
-import { sourceSkills } from './context.ts'
+import { sourceSkills, transcriptEntry } from './context.ts'
+import { ticketOfSession } from '../executor/dsh.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -151,7 +154,7 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(runtime: HttpHost): Routes {
+function routes(runtime: HttpHost, ctx: Context): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
@@ -160,6 +163,23 @@ function routes(runtime: HttpHost): Routes {
     'GET projects/chats': () => controllerRequest('GET projects/chats'),
     'POST projects/register': async ({ body }) => controllerRequest('POST projects/register', await body(2048)),
     'POST projects/switch': async ({ body }) => controllerRequest('POST projects/switch', await body(2048)),
+    'POST projects/enable': async ({ body }) => controllerRequest('POST projects/enable', await body(2048)),
+    'GET sessions/:id/history': async ({ params, query }) => {
+      const ticketId = ticketOfSession(params.id)
+      if (params.id !== runtime.masterId && (!ticketId || !store.tickets.get(ticketId))) throw new RouteError(404, 'Unknown project session')
+      const { events } = await ctx.sessionController.inspect(params.id as SessionId)
+      const end = Math.min(events.length, z.coerce.number().int().nonnegative().parse(query.before ?? events.length))
+      const entries: ApiResponse<'GET sessions/:id/history'>['entries'] = []
+      let cursor = end
+      while (cursor > 0 && entries.length < 16) {
+        const index = --cursor
+        const entry = transcriptEntry(events[index]!)
+        if (!entry) continue
+        entries.push({ index, role: entry.message.role, text: entry.message.content.map(block =>
+          block.type === 'text' ? block.text : `[${block.type}]`).join('\n') })
+      }
+      return { entries: entries.reverse(), before: cursor || null }
+    },
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
@@ -236,7 +256,7 @@ function match(table: Routes, method: string, segments: string[]) {
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
-  const table = routes(runtime)
+  const table = routes(runtime, ctx)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -246,9 +266,49 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
+        const expected = req.headers['x-orchestrator-expected-repository']
+        if (expected !== undefined && (!runtime.configured() || expected !== runtime.deployment.repository))
+          throw new ProjectControllerError(409, 'The requested project does not own this runtime.')
+        const selected = req.headers['x-orchestrator-project']
+        if (selected !== undefined) {
+          if (typeof selected !== 'string' || !/^\d{1,20}$/.test(selected) || expected !== undefined
+            || url.pathname.startsWith('/orchestrator/api/projects')) throw new RouteError(400, 'Invalid project selection')
+          const project = (await controllerRequest('GET projects')).projects.find(item => item.repositoryId === selected)
+          if (!project) throw new RouteError(404, 'Unknown project')
+          const instance = project.runtime
+          if (instance?.status !== 'online' || !instance.port) throw new ProjectControllerError(503, 'The selected project is offline.')
+          if (instance.port === ctx.webServer.port) {
+            if (!runtime.configured() || runtime.deployment.repository !== project.repository)
+              throw new ProjectControllerError(409, 'The requested project does not own this runtime.')
+          } else {
+            if (!Number.isInteger(instance.port) || !(instance.primary ? instance.port === 3082 : instance.port >= 39100 && instance.port <= 39999))
+              throw new ProjectControllerError(503, 'The project has an invalid runtime endpoint.')
+            await forwardProject(req, res, url, instance.port, project.repository)
+            return
+          }
+        }
         const query = Object.fromEntries(url.searchParams)
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }
+}
+
+/** Forward only a matched management operation to a registered loopback instance. Each recipient checks its repository. */
+function forwardProject(req: IncomingMessage, res: ServerResponse, url: URL, port: number, repository: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const forwarded = request({ hostname: '127.0.0.1', port, path: url.pathname + url.search, method: req.method,
+      headers: { 'x-orchestrator-request': '1', 'x-orchestrator-expected-repository': repository,
+        'content-type': 'application/json' } }, reply => {
+      res.writeHead(reply.statusCode ?? 502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff' })
+      reply.on('error', () => res.destroy())
+      reply.pipe(res)
+      reply.on('end', resolve)
+    })
+    res.on('close', () => { forwarded.destroy(); resolve() })
+    forwarded.setTimeout(120_000, () => forwarded.destroy(new Error('Project request timed out')))
+    forwarded.on('error', () => { if (res.headersSent) { res.destroy(); resolve() } else reject(new ProjectControllerError(503, 'Project runtime unavailable.')) })
+    req.pipe(forwarded)
+  })
 }
