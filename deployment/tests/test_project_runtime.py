@@ -57,6 +57,10 @@ class ParallelProjects(unittest.TestCase):
             self.assertEqual((legacy / "sdk/worker-old-ticket/session.v4.jsonl.zstd").read_bytes(), b"old history")
             with self.assertRaises(ValueError):
                 runtime.install_instance(instance, state, runtime.FIRST_PORT + 1)
+            (legacy / "sdk/worker-not-in-project").mkdir()
+            with self.assertRaisesRegex(ValueError, "不同项目"):
+                runtime.install_instance(self.base / "alternative", state, runtime.FIRST_PORT)
+            self.assertFalse((self.base / "alternative").exists())
 
     def test_spectating_is_read_only_and_each_online_repo_reports_its_own_port(self):
         b_port = self.registry.reserve_port("20")

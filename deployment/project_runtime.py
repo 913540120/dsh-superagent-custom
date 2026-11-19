@@ -65,9 +65,13 @@ def install_instance(instance, state, port):
             for group in LEGACY_SESSIONS.iterdir():
                 if group.is_symlink() or not group.is_dir():
                     continue
-                if any(child.name in known and child.is_dir() for child in group.iterdir()):
-                    shutil.copytree(group, sessions / group.name,
-                                    ignore=shutil.ignore_patterns("*.lock"), symlinks=True)
+                names = {child.name for child in group.iterdir() if child.is_dir()}
+                if not names.intersection(known):
+                    continue
+                if any(name.startswith(("worker-", "orchestrator-")) and name not in known for name in names):
+                    raise ValueError("一个历史工作区包含不同项目的受管会话，请先核对原始目录。")
+                shutil.copytree(group, sessions / group.name,
+                                ignore=shutil.ignore_patterns("*.lock"), symlinks=True)
         (staged / "runtime.yml").write_text(overlay)
         staged.rename(instance)
 
