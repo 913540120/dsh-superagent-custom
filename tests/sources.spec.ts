@@ -4,7 +4,7 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
   from '../src/sources/feishu.ts'
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
-import { runFeishu } from '../src/sources/feishu-loops.ts'
+import { refreshChatNames, runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
@@ -257,6 +257,36 @@ describe('feishu source', () => {
     expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.messageId)).toEqual(['om_3'])
     expect(lark.mock.calls.filter(([args]) => args[1] === '+threads-messages-list')).toHaveLength(1)
     h.store.close()
+  })
+  it('never polls a foreign retained topic or exposes it for assessment or reply in a managed project', async () => {
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    const h = host()
+    try {
+      const settings = h.store.settings()
+      const config = { chats: [{ chatId: 'oc_team', listen: 'mentions' }], directMessages: false, otherChats: 'none' }
+      h.store.saveSettings({ ...settings, sources: { ...settings.sources, feishu: { enabled: true, config } } })
+      const foreign = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_other', chat_type: 'group', sender_id: MEMBER,
+        sender_type: 'user', content: 'old task text', create_time: String(Date.now()) }, 'ou_bot', 'cli_bot')!
+      h.store.triggers.save(foreign)
+      subscribed(h, foreign.threads[0]!, { chatId: 'oc_other', messageId: 'om_root', sourceTriggerId: foreign.id })
+      const lark = vi.spyOn(h.commands, 'lark')
+      await pollFeishuThreads(h)
+      await backfillChat(h, 'oc_other', false, foreign.at, foreign.at, new AbortController().signal)
+      expect(lark).not.toHaveBeenCalled()
+      expect(h.store.get(KV.feishu.initialized('feishu:oc_other:om_root'))).toBeUndefined()
+      expect(h.sources.threadContext(foreign)).toBeUndefined()
+      expect(h.sources.channelAllowed(foreign.channel!)).toBe(false)
+      expect(h.sources.scope({ source: 'feishu', meta: { chatId: 'oc_team', direct: false } }).listened).toBe(true)
+      lark.mockResolvedValue({ chats: [{ chat_id: 'oc_team', name: 'Team' }, { chat_id: 'oc_other', name: 'Other project' }] })
+      expect(await refreshChatNames(h)).toEqual({ oc_team: 'Team' })
+      expect(h.store.get(KV.sources.labels('feishu'))).toEqual({ oc_team: 'Team' })
+      // Even the right group cannot receive on a project configured to listen to other chats too.
+      h.store.saveSettings({ ...settings, sources: { ...settings.sources, feishu: { enabled: true, config: { ...config, otherChats: 'mentions' } } } })
+      expect(h.sources.scope({ source: 'feishu', meta: { chatId: 'oc_team', direct: false } }).listened).toBe(false)
+    } finally {
+      h.store.close()
+      vi.unstubAllEnvs()
+    }
   })
   it('recovers the topics of a chat while they had a message in the last two weeks, and forgets quieter ones', async () => {
     const h = host()
@@ -1089,12 +1119,14 @@ describe('feishu event consumer', () => {
   it('takes in the event lines it reads, records each chat as direct or not, and reports a malformed line without stopping', async () => {
     writeFileSync(join(dir, 'events'), [event('om_1', 'oc_group', 'group'), event('om_2', 'oc_dm', 'p2p'), 'not json',
       event('om_3', 'oc_group', 'group')].join('\n') + '\n')
-    const { ctx, health, store } = consumerSource(cli('events'))
+    const { ctx, store } = consumerSource(cli('events'))
+    const report = vi.spyOn(ctx, 'report')
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(store.triggers.get(feishuTriggerId('om_3'))).toBeDefined(), until)
     expect(['om_1', 'om_2'].map(id => store.triggers.get(feishuTriggerId(id))?.meta.direct)).toEqual([false, true])
     expect(store.get(KV.feishu.chats)).toEqual({ oc_group: false, oc_dm: true })
-    expect(health.feishu).toMatchObject({ state: 'error', detail: expect.stringContaining('JSON') })
+    // The ready marker is on stderr; its arrival order relative to malformed stdout is not guaranteed.
+    expect(report).toHaveBeenCalledWith('feishu', expect.objectContaining({ state: 'error', detail: expect.stringContaining('JSON') }))
     controller.abort(); await running; store.close()
   }, 20_000)
   it('drops the events it reads once the Source is off', async () => {
@@ -1108,6 +1140,29 @@ describe('feishu event consumer', () => {
     await new Promise(resolve => setTimeout(resolve, 300))
     expect(store.triggers.get(feishuTriggerId('om_9'))).toBeUndefined()
     controller.abort(); await running; store.close()
+  }, 20_000)
+  it.each(['oc_projectA', 'oc_projectB'])('stores only live messages from %s in that project, including seen-chat state', async projectChat => {
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    const other = projectChat === 'oc_projectA' ? 'oc_projectB' : 'oc_projectA'
+    const { ctx, store } = consumerSource(cli('events'), {
+      chats: [{ chatId: projectChat, listen: 'mentions' }], directMessages: false, otherChats: 'none',
+    })
+    try {
+      writeFileSync(join(dir, 'events'), [event('om_other', other, 'group'), event('om_dm', 'oc_dm', 'p2p'),
+        event('om_own', projectChat, 'group')].join('\n') + '\n')
+      running = runFeishu(ctx, controller.signal)
+      await vi.waitFor(() => expect(store.triggers.get(feishuTriggerId('om_own'))).toBeDefined(), until)
+      expect(store.triggers.get(feishuTriggerId('om_other'))).toBeUndefined()
+      expect(store.triggers.get(feishuTriggerId('om_dm'))).toBeUndefined()
+      expect(store.read.recentTriggers().map(trigger => trigger.meta.chatId)).toEqual([projectChat])
+      expect(store.get(KV.feishu.chats)).toEqual({ [projectChat]: false })
+      expect(store.get(KV.feishu.history(other))).toBeUndefined()
+    } finally {
+      controller.abort()
+      await running
+      store.close()
+      vi.unstubAllEnvs()
+    }
   }, 20_000)
   it('keeps a chat\'s history cursor when its read fails, and recovers known direct chats only while direct messages are on', async () => {
     const hour = new Date(Date.now() - 3_600_000).toISOString()

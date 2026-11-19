@@ -17,7 +17,19 @@ interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
 
+export interface ProjectChat { chatId: string; chatName: string }
+export interface Project extends ProjectChat { repository: string; repositoryId: string }
+export interface ProjectOperation { id: string; repository: string; status: 'running' | 'succeeded' | 'failed'; error?: string }
+export interface ProjectList { current: string | null; projects: Project[]; operation: ProjectOperation | null }
+export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  github: ['repository', 'cli'], feishu: ['cli', 'chats', 'directMessages', 'otherChats'],
+}
+
 export interface Api {
+  'GET projects': { response: ProjectList }
+  'GET projects/chats': { response: { chats: ProjectChat[] } }
+  'POST projects/register': { body: { repository: string; chatId: string }; response: { project: Project } }
+  'POST projects/switch': { body: { repository: string }; response: { operation: ProjectOperation } }
   'GET state': { response: StateView }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }

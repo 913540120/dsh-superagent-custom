@@ -63,6 +63,8 @@ export type ContextPartName = 'thread' | 'root' | 'parent'
 export interface ContextPart { messages: ContextMessage[]; next?: string | undefined; body: Record<string, unknown>; status?: string }
 /** Bounded thread context reader used by assessments to inspect messages and images around a trigger. */
 export interface ThreadContext<C> {
+  /** Returns false when a retained trigger may no longer be used to read source messages or images. */
+  available?(trigger: Trigger, config: C | undefined): boolean
   /** The ID of the Trigger's own message among the messages of its Thread. */
   messageId(trigger: Trigger): string
   /** Reads a page of thread messages (`thread`, first page when `cursor` is omitted), the topic root (`root`), or the replied-to message (`parent`). */

@@ -13,6 +13,8 @@ import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
+import { PROJECT_SOURCE_FIELDS } from './api.ts'
+import { projectManagementEnabled } from './project-controller.ts'
 
 /**
  * Indicates an optimistic concurrency conflict when saving or syncing a settings block against a stale revision.
@@ -22,6 +24,17 @@ export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
+function protectProjectBinding(current: SettingsValue, candidate: SettingsValue, block: SettingsBlock, sources: SourceRegistry): void {
+  if (!projectManagementEnabled()) return
+  if (block === 'executor' && (current.executor.directory !== candidate.executor.directory || current.executor.prepare !== candidate.executor.prepare))
+    throw new UserError('projectBindingManaged')
+  if (!block.startsWith('source:')) return
+  const id = block.slice(7), fields = PROJECT_SOURCE_FIELDS[id]
+  if (!fields) return
+  const old = sources.instance(id, current), next = sources.instance(id, candidate)
+  if (old?.enabled !== next?.enabled || fields.some(key => JSON.stringify(old?.config[key]) !== JSON.stringify(next?.config[key])))
+    throw new UserError('projectBindingManaged')
+}
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -157,6 +170,7 @@ export class Settings {
     const parsed = rules.parse(value, sources, id)
     const current = store.settings()
     const candidate = rules.merge(current, parsed, id)
+    protectProjectBinding(current, candidate, block, sources)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
     if (model && JSON.stringify(model) !== JSON.stringify(previous)) {

@@ -1,0 +1,20 @@
+[Unit]
+Description=SuperAgent project registry and repository switch controller
+Requires=superagent-projects.socket
+After=superagent-projects.socket
+
+[Service]
+Type=simple
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -EsB /usr/local/lib/superagent-projects/project_service.py
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/superagent /run
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+Restart=on-failure
+RestartSec=3

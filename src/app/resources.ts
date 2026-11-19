@@ -5,6 +5,7 @@ import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../execu
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
+import { projectChatAllowed } from '../sources/feishu-project.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
@@ -96,6 +97,12 @@ const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean
 const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => {
   const found = host.store.triggers.get(id)
   if (!found) throw new UserError('unknownTrigger')
+  if (found.source === 'feishu') {
+    const binding = host.store.settings().sources.feishu
+    if (!projectChatAllowed(binding?.enabled ? binding.config : undefined, found.meta.chatId, found.meta.direct)) {
+      throw new UserError('unknownTrigger')
+    }
+  }
   const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
   if (ticketId && (!ticket || !readable(host, ticket, found))) throw new UserError('notReached')
   return found

@@ -65,7 +65,8 @@ it('folds consecutive automated messages from one sender on a Thread, showing th
   expect(text()).toContain('CI b3')
 })
 
-it('reads the page around a link\'s target once, also for a Trigger the Thread does not have, while it polls the newest page', async () => {
+it.each([false, true])('reads a linked Trigger once while polling the newest page (project management %s)', async managed => {
+  if (managed) server.projects = { current: server.setup.accounts!.repository, projects: [], operation: null }
   vi.useFakeTimers({ shouldAdvanceTime: true })
   onTestFinished(() => { vi.useRealTimers() })
   at({ page: 'trigger', id: 'feishu:oc_1:om_root', query: { trigger: 'gone' } })

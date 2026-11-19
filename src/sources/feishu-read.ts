@@ -3,6 +3,8 @@ import { z } from 'zod'
 import type { Trigger } from '../core/index.ts'
 import { validItems, type Commands } from '../infra/commands.ts'
 import { admissionImageKeys, readAdmissionImage } from './feishu-image.ts'
+import { projectChatAllowed } from './feishu-project.ts'
+import type { FeishuConfig } from './feishu.ts'
 import { feishuRef, feishuTime, HistoricalMessageSchema, HistoryPageSchema, historyText, withMentionNames, type HistoricalMessage }
   from './feishu-trigger.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
@@ -150,7 +152,8 @@ function sourceRef(trigger: Trigger): FeishuRef {
   if (!ref) throw new Error('A Feishu source trigger is required')
   return ref
 }
-export const feishuThreadContext: ThreadContext<{ readPageSize: number }> = {
+export const feishuThreadContext: ThreadContext<FeishuConfig> = {
+  available: (trigger, config) => projectChatAllowed(config, trigger.meta.chatId, trigger.meta.direct),
   messageId: trigger => String(trigger.meta.messageId ?? ''),
   read: async (commands, trigger, part, cursor, config) => {
     const ref = sourceRef(trigger)

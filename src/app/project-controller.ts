@@ -1,0 +1,49 @@
+import { request } from 'node:http'
+import { z } from 'zod'
+import type { ApiResponse } from './api.ts'
+
+export const projectManagementEnabled = () => process.env.DSH_SUPERAGENT_MANAGED_PROJECTS === '1'
+const socketPath = '/run/superagent-projects.sock'
+const endpoints = {
+  'GET projects': '/projects', 'GET projects/chats': '/chats',
+  'POST projects/register': '/projects/register', 'POST projects/switch': '/projects/switch',
+} as const
+const repository = z.string().max(140).regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/)
+const select = z.object({ repository }).strict()
+const register = select.extend({ chatId: z.string().max(128).regex(/^oc_[a-zA-Z0-9]+$/) }).strict()
+
+/** An operator-visible validation, conflict, or availability error returned by the project controller. */
+export class ProjectControllerError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
+/** Only these four operations reach the external service. The browser cannot choose a socket, URL, or shell command. */
+export async function controllerRequest<K extends keyof typeof endpoints>(route: K, value?: unknown): Promise<ApiResponse<K>> {
+  if (!projectManagementEnabled()) throw new ProjectControllerError(404, 'Project management is disabled on this deployment.')
+  const body = route === 'POST projects/register' ? JSON.stringify(register.parse(value))
+    : route === 'POST projects/switch' ? JSON.stringify(select.parse(value)) : undefined
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(new ProjectControllerError(503, 'Project controller unavailable.'))
+    const req = request({ socketPath, path: endpoints[route], method: body ? 'POST' : 'GET',
+      headers: body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {} }, res => {
+      let size = 0
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer) => {
+        size += chunk.length
+        if (size > 1024 * 1024) req.destroy(new Error('Project response too large'))
+        else chunks.push(chunk)
+      })
+      res.on('error', fail)
+      res.on('end', () => {
+        try {
+          const result = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) resolve(result as ApiResponse<K>)
+          else reject(new ProjectControllerError(res.statusCode ?? 503, typeof result?.error === 'string' ? result.error : 'Project request failed.'))
+        } catch { fail() }
+      })
+    })
+    req.on('error', fail)
+    req.setTimeout(120_000, () => req.destroy(new Error('Project request timed out')))
+    req.end(body)
+  })
+}

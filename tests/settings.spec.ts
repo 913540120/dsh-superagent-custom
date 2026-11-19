@@ -15,6 +15,29 @@ function deferred<T>() {
 }
 const model = { provider: 'worker-provider', model: 'worker-model' }
 
+it('keeps a managed project binding fixed for both the panel and tools', async () => {
+  h = await startRuntime()
+  vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+  try {
+    const { settings, store } = h.runtime
+    const { sources, executor } = store.settings()
+    for (const origin of ['panel', 'tool'] as const) {
+      const feishu = sources.feishu!, github = sources.github!
+      for (const [key, patch] of Object.entries({ otherChats: 'mentions', directMessages: !feishu.config.directMessages, chats: [] })) {
+        await expect(settings.save('source:feishu', { ...feishu, config: { ...feishu.config, [key]: patch } },
+          store.blockRevision('source:feishu'), origin)).rejects.toMatchObject({ code: 'projectBindingManaged' })
+      }
+      await expect(settings.save('source:github', { ...github, config: { ...github.config, repository: 'owner/other' } },
+        store.blockRevision('source:github'), origin)).rejects.toMatchObject({ code: 'projectBindingManaged' })
+      await expect(settings.save('executor', { ...executor, directory: '/different' }, store.blockRevision('executor'), origin))
+        .rejects.toMatchObject({ code: 'projectBindingManaged' })
+    }
+    const feishu = sources.feishu!
+    await expect(settings.save('source:feishu', { ...feishu, config: { ...feishu.config, readPageSize: 12 } },
+      store.blockRevision('source:feishu'), 'panel')).resolves.toMatchObject({ saved: true })
+  } finally { vi.unstubAllEnvs() }
+})
+
 it('refuses a save of a block that another save changed during its model or account check, and saves nothing of it', async () => {
   h = await startRuntime()
   const { settings, store } = h.runtime

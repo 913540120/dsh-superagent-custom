@@ -85,6 +85,8 @@ export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
+  projects?: ApiResponse<'GET projects'>
+  chats?: ApiResponse<'GET projects/chats'>['chats']
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
@@ -158,6 +160,7 @@ function sourceStatuses(): SourceStatusRow[] {
   })
 }
 const stateView = (): StateView => ({
+  ...server.projects ? { projectManagement: true } : {},
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
   // The panel does not read health; the service script does.
@@ -291,6 +294,21 @@ const ticketOf = (id: string) =>
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
+  'GET projects': { answer: () => server.projects ?? refuse(404, 'Unavailable') },
+  'GET projects/chats': { answer: () => ({ chats: server.chats ?? [] }) },
+  'POST projects/register': { body: true, answer: ({ body }) => {
+    const chat = server.chats?.find(item => item.chatId === body.chatId)
+    if (!chat || !server.projects) return refuse(400, 'Chat not found')
+    const project = { ...chat, repository: body.repository, repositoryId: String(server.projects.projects.length + 1) }
+    server.projects.projects.push(project)
+    return { project }
+  } },
+  'POST projects/switch': { body: true, answer: ({ body }) => {
+    if (!server.projects) return refuse(404, 'Unavailable')
+    const operation = { repository: body.repository, status: 'running' as const, id: 'switch-123' }
+    server.projects.operation = operation
+    return { operation }
+  } },
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {

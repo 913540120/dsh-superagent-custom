@@ -14,6 +14,7 @@ import { health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
+import { projectChatAllowed } from './feishu-project.ts'
 
 export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
   Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
@@ -23,9 +24,15 @@ const bot = (ctx: SourceContext): FeishuBot => {
   if (!resolved) throw new Error('The Feishu Source has no working bot CLI')
   return resolved
 }
-async function receive(ctx: SourceContext, trigger: Trigger): Promise<void> {
-  await ctx.receive(trigger)
+async function receive(ctx: SourceContext, trigger: Trigger, config = enabled(ctx), live = false): Promise<void> {
+  if (!config || !projectChatAllowed(config, trigger.meta.chatId, trigger.meta.direct)) return
   const chatId = String(trigger.meta.chatId ?? '')
+  if (live && chatId) {
+    const chats = ctx.state.get(KV.feishu.chats) ?? {}
+    chats[chatId] = trigger.meta.direct === true
+    ctx.state.set(KV.feishu.chats, chats)
+  }
+  await ctx.receive(trigger)
   if (!chatId) return
   const name = ctx.state.get(KV.sources.labels(SOURCE))?.[chatId] ?? chatId
   const chat = trigger.meta.direct === true ? { value: { zh: '私聊', en: 'Direct message' } } : { value: name }
@@ -86,13 +93,11 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   stdout.on('line', (line: string) => {
     chain = chain.then(async () => {
       if (line.length > 1_048_576) throw new Error('Feishu event exceeds 1 MiB')
-      const trigger = feishuTrigger(JSON.parse(line), bot(ctx).botId, bot(ctx).appId)
-      // Events already read when the Source is disabled are dropped; the consumer stops shortly after.
-      if (!trigger || !enabled(ctx)) return
-      const chats = ctx.state.get(KV.feishu.chats) ?? {}
-      chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
-      ctx.state.set(KV.feishu.chats, chats)
-      await receive(ctx, trigger)
+      const event = JSON.parse(line)
+      const config = enabled(ctx)
+      if (!config || !projectChatAllowed(config, event?.chat_id, event?.chat_type === 'p2p')) return
+      const trigger = feishuTrigger(event, bot(ctx).botId, bot(ctx).appId)
+      if (trigger) await receive(ctx, trigger, config, true)
     }).catch(error => { ctx.report('feishu', { state: 'error', detail: String(error) }) })
   })
   try {
@@ -109,7 +114,9 @@ export async function refreshChatNames(ctx: SourceContext, signal?: AbortSignal)
   const commands = ctx.commands.withSignal(signal)
   const result = z.looseObject({ chats: z.array(z.looseObject({ chat_id: z.string(), name: z.string().nullish() })).optional() })
     .parse(await commands.lark(['im', '+chat-list', '--page-all', '--page-size', '100']))
-  const names = Object.fromEntries((result.chats ?? []).filter(chat => chat.name).map(chat => [chat.chat_id, chat.name!]))
+  const config = enabled(ctx)
+  const names = Object.fromEntries((result.chats ?? []).filter(chat => chat.name && projectChatAllowed(config, chat.chat_id, false))
+    .map(chat => [chat.chat_id, chat.name!]))
   ctx.state.set(KV.sources.labels(SOURCE), names)
   return names
 }
@@ -142,6 +149,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
     const tally = { skipped: 0 }
     for (const [chatId, direct] of Object.entries(chats)) {
       if (signal.aborted) break
+      if (!projectChatAllowed(enabled(ctx), chatId, direct)) continue
       const started = new Date().toISOString()
       const cursorKey = KV.feishu.history(chatId)
       const since = ctx.state.get(cursorKey)
@@ -165,6 +173,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
  */
 export async function backfillChat(ctx: SourceContext, chatId: string, direct: boolean, since: string, until: string,
   signal: AbortSignal, tally: Tally = { skipped: 0 }): Promise<void> {
+  if (!projectChatAllowed(enabled(ctx), chatId, direct)) return
   const commands = ctx.commands.withSignal(signal)
   const topicsKey = KV.feishu.topics(chatId)
   const topics = { ...ctx.state.get(topicsKey) }
@@ -223,7 +232,8 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
   if (!ref) throw new Error('Subscribed thread has no retained source message')
   const config = enabled(ctx)
   // The Source was turned off; the next round polls again.
-  if (!config) return
+  const direct = ctx.state.get(KV.feishu.chats)?.[ref.chatId] === true
+  if (!config || !projectChatAllowed(config, ref.chatId, direct)) return
   const commands = ctx.commands.withSignal(signal)
   const pageSize = config.readPageSize
   const checkpoint = KV.feishu.seen(thread.key)
@@ -237,7 +247,6 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
     }
     ctx.state.set(checkpoint, [...known])
   }
-  const direct = ctx.state.get(KV.feishu.chats)?.[ref.chatId] === true
   const since = Date.parse(thread.createdAt)
   const root = thread.ref.id.slice(thread.ref.id.indexOf(':') + 1)
   let resource: string | null = `feishu/${ref.triggerId}/thread`

@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { FeishuBotSchema } from '../deployment.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
 import { feishuThreadContext } from './feishu-read.ts'
+import { projectChatAllowed } from './feishu-project.ts'
 import { refreshChatNames, runFeishu } from './feishu-loops.ts'
 import { SOURCE, feishuTriggerId } from './feishu-trigger.ts'
 import { sourceContext } from './host.ts'
@@ -52,6 +53,7 @@ export const feishuKind: SourceKind<FeishuConfig> = {
   ],
   health: ['feishu', 'history'],
   scope({ meta }, config) {
+    if (!projectChatAllowed(config, meta.chatId, meta.direct)) return { listened: false, reason: 'chat_not_allowed' }
     if (meta.direct === true) return config.directMessages ? { listened: true, observed: false, row: 'direct' } : { listened: false, reason: 'direct_messages_not_allowed' }
     const chat = config.chats.find(item => item.chatId === meta.chatId)
     if (chat) return { listened: true, observed: chat.listen === 'all', row: chat.chatId }

@@ -1,6 +1,7 @@
 /** Source status view (health, filtered Triggers, dropped replies) and Source settings cards. */
 import { useEffect, useState } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
+import { PROJECT_SOURCE_FIELDS } from '../app/api.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
@@ -13,7 +14,8 @@ import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead
 
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call } = usePanel()
-  const { running } = usePanelData()
+  const { running, state } = usePanelData()
+  const locked = state?.projectManagement ? PROJECT_SOURCE_FIELDS[source.id] : undefined
   const { reload } = useSettings()
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const refreshLabels = async () => { const { added } = await call('POST sources/:id/labels',
@@ -26,10 +28,11 @@ function SourceCard({ source }: { source: SourceView }) {
   const restarts = draft.dirty && source.restarts.some(changed)
   const description = localized(t, source.description)
   // Hide derived facts for unsaved field edits until the new value is saved.
-  const field = (spec: FieldSpec) => <SourceField key={spec.key} field={spec} value={value.config[spec.key]} saved={saved.config[spec.key]}
+  const field = (spec: FieldSpec) => <fieldset key={spec.key} className="dt-fieldset" disabled={locked?.includes(spec.key)}>
+    <SourceField field={spec} value={value.config[spec.key]} saved={saved.config[spec.key]}
     labels={source.labels}
     refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
-    onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
+    onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} /></fieldset>
   const advanced = source.fields.filter(spec => spec.advanced)
   return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
@@ -40,9 +43,11 @@ function SourceCard({ source }: { source: SourceView }) {
             {!source.installed && <Tag tone="warning">{t('sourceNotInstalled')}</Tag>}
           </div>
         </div>
-        {source.installed && <Switch checked={value.enabled} onChange={enabled => draft.edit({ ...value, enabled })}
-          label={t('sourceEnable', { name: localized(t, source.title) })} />}
+        {source.installed && <fieldset className="dt-fieldset" disabled={!!locked}>
+          <Switch checked={value.enabled} onChange={enabled => draft.edit({ ...value, enabled })}
+            label={t('sourceEnable', { name: localized(t, source.title) })} /></fieldset>}
       </div>
+      {locked && <Hint>{t('projectBindingHint')}</Hint>}
       {problem && <div className="dt-row-buttons">
         <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
       </div>}

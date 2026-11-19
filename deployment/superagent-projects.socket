@@ -1,0 +1,12 @@
+[Unit]
+Description=SuperAgent project management socket
+
+[Socket]
+ListenStream=/run/superagent-projects.sock
+SocketUser=superagent
+SocketGroup=superagent
+SocketMode=0600
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

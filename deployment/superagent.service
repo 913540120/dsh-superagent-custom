@@ -1,0 +1,23 @@
+[Unit]
+Description=DeepSeek SuperAgent
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=simple
+User=superagent
+Group=superagent
+WorkingDirectory=/home/superagent/dsh-superagent-prototype
+Environment=HOME=/home/superagent
+Environment=DSH_HOME=/home/superagent/.dsh
+Environment=PATH=/home/superagent/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/dsh --profile superagent --no-open
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=330
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+[Install]
+WantedBy=multi-user.target

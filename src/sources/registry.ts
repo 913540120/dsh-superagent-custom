@@ -110,7 +110,8 @@ export class SourceRegistry implements SourceScope {
     const kind = this.kinds.get(trigger.source)
     const context = kind?.threadContext
     if (!kind || !context) return undefined
-    const { config } = this.resolve(kind, settings.sources[kind.kind])
+    const { enabled, config } = this.resolve(kind, settings.sources[kind.kind])
+    if (context.available && !context.available(trigger, enabled ? config : undefined)) return undefined
     return {
       messageId: context.messageId(trigger),
       read: (commands, part, cursor) => context.read(commands, trigger, part, cursor, config),
