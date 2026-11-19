@@ -12,6 +12,7 @@ import tempfile
 
 
 DB = "orchestrator.sqlite"
+ROUTING_DB = os.environ.get("DSH_SUPERAGENT_FEISHU_ROUTING_DB")
 # Support the block form written by the deployment, preserving every other byte
 # (including model configuration, comments, line endings and credential references).
 _ENTRY = re.compile(rb"(?m)^- +id: +['\"]?dsh-superagent['\"]? *(?:#[^\r\n]*)?\r?$")
@@ -168,15 +169,28 @@ def check_pair(settings, chat_id, cli):
         raise ValueError("已保存的飞书来源与登记不符。请核对仓库原先绑定的专属群。")
 
 
-def check_group_history(state, chat_id):
+def check_group_history(state, chat_id, repository=None):
     with _read_db(state) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trigger'").fetchone():
-            mixed = db.execute("""
-                SELECT 1 FROM trigger WHERE json_extract(value,'$.source')='feishu'
-                  AND json_extract(value,'$.meta.chatId') IS NOT ? LIMIT 1
-            """, (chat_id,)).fetchone()
-            if mixed:
-                raise ValueError("已有历史包含其他飞书群的消息，需要先核对历史归属。原有记录已保留。")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trigger'").fetchone():
+            return
+        others = """SELECT 1 FROM trigger AS e WHERE json_extract(e.value,'$.source')='feishu'
+                    AND json_extract(e.value,'$.meta.chatId') IS NOT ?"""
+        if not db.execute(others + " LIMIT 1", (chat_id,)).fetchone():
+            return
+        # Preserve historical topics across restarts. Only a matching durable
+        # routing receipt authorizes shared-group history in a project database.
+        if repository and ROUTING_DB and Path(ROUTING_DB).is_absolute():
+            db.execute("ATTACH DATABASE ? AS routing", (Path(ROUTING_DB).as_uri() + "?mode=ro",))
+            unknown = db.execute(others + """ AND NOT EXISTS (
+                SELECT 1 FROM routing.feishu_message m JOIN routing.feishu_topic t USING(chatId,rootId)
+                WHERE m.chatId=json_extract(e.value,'$.meta.chatId')
+                  AND m.messageId=json_extract(e.value,'$.meta.messageId')
+                  AND m.rootId=json_extract(e.value,'$.meta.sharedFeishuRoot')
+                  AND m.triggerId=e.id AND t.repository=? COLLATE NOCASE
+            ) LIMIT 1""", (chat_id, repository)).fetchone()
+            if not unknown:
+                return
+        raise ValueError("已有历史包含其他飞书群的消息，需要先核对历史归属。原有记录已保留。")
 
 
 def _set_group(settings, allowed, pair):

@@ -91,7 +91,7 @@ def prepare(project, port, primary):
         prepare_state(switch.ORIGINAL, state, slug, clone, workspace, pair=pair)
     switch.check_clone(clone, slug)
     validate_target(state, slug, clone, workspace)
-    check_group_history(state, project["chatId"])
+    check_group_history(state, project["chatId"], slug)
     if never_bound(project_settings(state)):
         adopt_unused_source(state, switch.ORIGINAL, (project["chatId"], project["chatName"], switch.LARK))
     check_pair(project_settings(state), project["chatId"], switch.LARK)

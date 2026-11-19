@@ -25,6 +25,8 @@ export interface Trigger {
   source: string
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[]
+  /** For an explicitly routed, single-ticket topic, the Source supplies the stable Trigger ID of its root message. */
+  ticketTopicRoot?: string
   actor: ActorRef
   /** Source-declared: the event was written by a person rather than a bot, CI, or this agent. */
   human: boolean
@@ -162,6 +164,8 @@ export interface Thread {
   lastAt?: string
   /** Tickets subscribed to this thread; live ones receive every trigger as context through fan-out. */
   subscriptions: string[]
+  /** First ticket that accepted or was assigned this routed topic's root. Other subscriptions do not take its replies. */
+  topicTicketId?: string
   /**
    * The subscribed tickets whose Executor follows the thread for read-only context, such as an Issue or another pull request
    * it found: its messages reach them, but grant nothing, and a person's message there resumes none of them that ended.

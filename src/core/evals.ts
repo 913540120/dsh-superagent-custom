@@ -88,11 +88,18 @@ export class Evals extends EnginePart {
     const started = thread.pending.filter(id => accepted.has(id))
     const startedTicket = (id: string): Reason => ({ code: 'startedTicket', triggerId: id, values: { ticket: accepted.get(id)!.ticketId! } })
     if (started.length) this.ignore(thread, started, started.map(startedTicket), policy, at)
-    const triggers = thread.pending.flatMap(id => { const trigger = this.repo.triggers.get(id); return trigger ? [trigger] : [] })
+    const pending = thread.pending.flatMap(id => { const trigger = this.repo.triggers.get(id); return trigger ? [trigger] : [] })
+    // Judge the explicitly selected topic's root on its own. Replies already in the queue become inputs when its ticket is created.
+    const root = pending.find(trigger => trigger.id === trigger.ticketTopicRoot)
+    const triggers = root ? [root] : pending
+    const batch = root ? [root.id] : thread.pending
     const tickets = this.ticketsOnThread(thread)
     const reasons: Reason[] = []
     let strongest: { trigger: Trigger; strength: Strength; basis: MandateBasis } | undefined
     for (const trigger of triggers) {
+      if (trigger.ticketTopicRoot && trigger.id !== trigger.ticketTopicRoot) {
+        reasons.push({ code: 'topicFollowup', triggerId: trigger.id }); continue
+      }
       const gate = policy.gate(trigger, thread, tickets)
       if (!gate.admissible) { reasons.push({ code: gate.reason, triggerId: trigger.id }); continue }
       const later = gate.strength === strongest?.strength && trigger.at >= strongest.trigger.at
@@ -100,16 +107,16 @@ export class Evals extends EnginePart {
       if (weaker || later) strongest = { trigger, strength: gate.strength, basis: gate.basis }
     }
     if (!strongest) {
-      if (thread.pending.length) this.ignore(thread, [...thread.pending], reasons.length ? reasons : [{ code: 'noAdmissible' }], policy, at)
+      if (batch.length) this.ignore(thread, [...batch], reasons.length ? reasons : [{ code: 'noAdmissible' }], policy, at)
       this.repo.threads.save(thread)
       return
     }
-    const evalId = key('eval', thread.key, policy.version, at, ...thread.pending)
+    const evalId = key('eval', thread.key, policy.version, at, ...batch)
     const deadline = new Date(Date.parse(at) + policy.evalTimeoutMs).toISOString()
     const { strength, trigger: { actor }, basis } = strongest
-    thread.evaluating = { id: evalId, threadKey: thread.key, triggerIds: thread.pending, primary: strongest.trigger.id, strength, actor, basis,
+    thread.evaluating = { id: evalId, threadKey: thread.key, triggerIds: batch, primary: strongest.trigger.id, strength, actor, basis,
       policyVersion: policy.version, startedAt: at, deadline }
-    thread.pending = []
+    thread.pending = root ? thread.pending.filter(id => id !== root.id) : []
     this.repo.threads.save(thread)
     for (const trigger of triggers) {
       this.repo.triggers.saveDisposition(trigger.id, { ...(this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at }), evalId })
@@ -131,6 +138,8 @@ export class Evals extends EnginePart {
   decide(triggerId: string, outcome: Outcome): Decision {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
+    if (trigger.ticketTopicRoot && ((outcome.kind === 'accept' && trigger.id !== trigger.ticketTopicRoot)
+      || (outcome.kind === 'stop' && this.thread(trigger.threads[0]!).topicTicketId !== outcome.ticketId))) throw new UserError('routedTopic')
     const held = this.holding(triggerId)
     if (outcome.evalId && held?.evaluating?.id !== outcome.evalId) throw new UserError('evalFinished', { eval: outcome.evalId })
     // Prevent a replayed trigger that already created a ticket from spawning a second one.

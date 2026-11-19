@@ -47,7 +47,8 @@ export const feishuParent = (trigger: Trigger): string | undefined =>
 export function feishuRef(trigger: Trigger): FeishuRef | undefined {
   const meta = trigger.meta as { chatId?: string; messageId?: string }
   if (trigger.source !== SOURCE || !meta.chatId || !meta.messageId) return undefined
-  return { triggerId: trigger.id, chatId: meta.chatId, messageId: meta.messageId, at: trigger.at }
+  return { triggerId: trigger.id, chatId: meta.chatId, messageId: meta.messageId, at: trigger.at,
+    ...(typeof trigger.meta.sharedFeishuRoot === 'string' ? { sharedRoot: trigger.meta.sharedFeishuRoot } : {}) }
 }
 
 /** A message from the history API; a deleted message may have no body/content. */

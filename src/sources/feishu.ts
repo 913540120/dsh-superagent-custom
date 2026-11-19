@@ -5,9 +5,10 @@ import { FeishuBotSchema } from '../deployment.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
 import { feishuThreadContext } from './feishu-read.ts'
 import { projectChatAllowed } from './feishu-project.ts'
+import { SharedFeishuRouting } from './feishu-routing.ts'
 import { refreshChatNames, runFeishu } from './feishu-loops.ts'
 import { SOURCE, feishuTriggerId } from './feishu-trigger.ts'
-import { sourceContext } from './host.ts'
+import { sourceContext, type SourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import type { SourceRegistry } from './registry.ts'
 
@@ -131,11 +132,37 @@ export const feishuSettings = (sources: SourceRegistry): FeishuConfig => sources
 
 export const name = 'dsh-superagent-feishu'
 export const inject = ['orchestrator']
+/** Binds shared-group channel, admission and context checks to this project's durable topic ownership. */
+export function routedFeishuKind(routing: SharedFeishuRouting, repository: () => string): SourceKind<FeishuConfig> {
+  const shared = (chatId: unknown) => chatId === routing.config.chatId
+  const owns = (meta: Record<string, unknown>) => meta.direct !== true && typeof meta.messageId === 'string'
+    && routing.owns(repository(), routing.config.chatId, meta.messageId)
+  return { ...feishuKind,
+    scope: (input, config) => shared(input.meta.chatId)
+      ? (owns(input.meta) ? { listened: true, observed: false, row: routing.config.chatId } : { listened: false, reason: 'chat_not_allowed' })
+      : feishuKind.scope!(input, config),
+    channel: { ...feishuKind.channel!,
+      allowed: (address, config) => shared(address.chatId) ? address.direct !== 'true' && owns(address) : feishuKind.channel!.allowed!(address, config) },
+    threadContext: { ...feishuThreadContext,
+      available: (trigger, config) => shared(trigger.meta.chatId) ? !!config && owns(trigger.meta) : feishuThreadContext.available!(trigger, config) },
+  }
+}
 export function apply(ctx: Context): void {
-  ctx.effect(() => ctx.orchestrator.sources.register(feishuKind), 'feishu: source kind')
   ctx.effect(() => {
+    const routing = SharedFeishuRouting.open()
+    const runtime = ctx.orchestrator
+    let source: SourceContext | undefined
+    const kind = routing ? routedFeishuKind(routing, () => source?.configured() ? source.deployment.repository : '') : feishuKind
+    let unregister: () => void
+    try { unregister = runtime.sources.register(kind) } catch (error) { routing?.close(); throw error }
+    source = sourceContext(runtime, kind)
     const controller = new AbortController()
-    const running = runFeishu(sourceContext(ctx.orchestrator, feishuKind), controller.signal)
-    return async () => { controller.abort(); await running }
+    const running = runFeishu(source, controller.signal, routing)
+    return async () => {
+      controller.abort()
+      try { await running } finally {
+        try { unregister() } finally { routing?.close() }
+      }
+    }
   })
 }

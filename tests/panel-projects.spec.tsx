@@ -9,9 +9,11 @@ it('registers the exact selected chat and switches, showing the target as curren
   const original = server.setup.accounts!.repository
   server.projects = { current: original, operation: null,
     projects: [{ repository: original, repositoryId: '1', chatId: 'oc_one', chatName: 'Dev' }] }
-  server.chats = [{ chatId: 'oc_one', chatName: 'Dev' }, { chatId: 'oc_two', chatName: 'Dev' }]
+  server.projects.sharedFeishu = { chatId: 'oc_shared', chatName: 'Multi', repositories: [original] }
+  server.chats = [{ chatId: 'oc_one', chatName: 'Dev' }, { chatId: 'oc_two', chatName: 'Dev' }, { chatId: 'oc_shared', chatName: 'Multi' }]
   await mount()
   await click('项目')
+  expect(text()).toContain('共享派单群 · Multi')
   await click('登记项目')
   const options = field<HTMLSelectElement>('飞书群')
   expect([...options.options].map(option => option.value)).toEqual(['', 'oc_two'])

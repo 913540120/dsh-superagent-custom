@@ -14,6 +14,7 @@ export const REASONS = {
   humanStop: 'Human asked to stop',
   legacyImport: 'Imported from the pre-domain-model task record',
   forwarded: 'Forwarded to the worker of the Ticket already on this Thread',
+  topicFollowup: 'A reply on a routed Thread needs its original ticket to receive it',
   senderNotMember: 'The sender is not on the Source\'s list',
   retried: 'Retried by a person',
   hostRestarted: 'dsh-superagent restarted',

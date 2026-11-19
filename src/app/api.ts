@@ -30,6 +30,7 @@ export interface ProjectList {
   projects: Project[]
   operation: ProjectOperation | null
   globalWorkers?: { limit: number; running: number; queued: number }
+  sharedFeishu?: ProjectChat & { repositories: string[] }
 }
 export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   github: ['repository', 'cli'], feishu: ['cli', 'chats', 'directMessages', 'otherChats'],

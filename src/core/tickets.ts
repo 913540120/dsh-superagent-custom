@@ -49,7 +49,10 @@ export class Tickets extends EnginePart {
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
-    for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
+    for (const triggerId of triggerIds) {
+      const trigger = this.repo.triggers.get(triggerId)
+      if (trigger) this.subscribeToTrigger(id, trigger)
+    }
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
     this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
@@ -106,11 +109,14 @@ export class Tickets extends EnginePart {
   attachable(ticketId: string, triggerId: string): Trigger {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
+    if (trigger.ticketTopicRoot && (trigger.id === trigger.ticketTopicRoot || this.thread(trigger.threads[0]!).topicTicketId !== ticketId)) {
+      throw new UserError('routedTopic')
+    }
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
     const current = this.require(ticketId)
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
-    if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
+    if ((!liveTicket(current) || trigger.ticketTopicRoot) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
   }
   /**
@@ -412,6 +418,24 @@ export class Tickets extends EnginePart {
     thread.context = [...thread.context ?? [], ticketId]
     this.repo.threads.save(thread)
     return true
+  }
+  /** Subscribe to a Trigger; the first assignment of an explicitly routed topic's root also claims its pending replies. */
+  private subscribeToTrigger(ticketId: string, trigger: Trigger): void {
+    for (const ref of trigger.threads) this.subscribe(ticketId, ref)
+    if (trigger.ticketTopicRoot !== trigger.id) return
+    const thread = this.thread(trigger.threads[0]!)
+    if (thread.topicTicketId) return
+    thread.topicTicketId = ticketId
+    // A reply may have reached intake while the root was still being assessed. Deliver it once to the same ticket
+    // before the next evaluation can turn it into a separate assignment. The root itself is an origin or an attachment.
+    const replies = thread.pending.flatMap(id => {
+      const reply = this.repo.triggers.get(id)
+      return reply && reply.id !== trigger.id && reply.ticketTopicRoot === trigger.id ? [reply] : []
+    })
+    const ids = new Set(replies.map(reply => reply.id))
+    thread.pending = thread.pending.filter(id => !ids.has(id))
+    this.repo.threads.save(thread)
+    for (const reply of replies) this.attach(ticketId, reply)
   }
   /** Subscribe a ticket to a Thread; later Triggers on it reach the ticket as Inputs, as the ticket's own once it was for context. */
   private subscribe(ticketId: string, ref: ThreadRef): void {

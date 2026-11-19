@@ -67,7 +67,9 @@ export function ProjectsPage() {
       <ul className="dt-list">{data?.projects.map(project => <li className="dt-row" key={project.repositoryId}>
         <div className="dt-row-main"><strong className="dt-row-title">{project.repository}</strong>
           <span className="dt-row-meta">{project.chatName}
-            {parallel && !project.runtime?.primary && <span>{t('projectGithubIngress')}</span>}</span></div>
+            {data?.sharedFeishu?.repositories.includes(project.repository)
+              ? <span>{t('projectSharedFeishu', { chat: data.sharedFeishu.chatName })}</span>
+              : parallel && !project.runtime?.primary && <span>{t('projectGithubIngress')}</span>}</span></div>
         <div className="dt-row-actions">{parallel ? <>
           <span>{t(project.runtime?.status === 'online' ? 'projectOnline' : project.runtime?.status === 'starting' ? 'projectStarting'
             : project.runtime?.status === 'failed' ? 'projectFailed' : 'projectOffline')}</span>
@@ -100,7 +102,9 @@ export function ProjectsPage() {
       <fieldset className="dt-fieldset" disabled={locked}>
         <label className="dt-field">{t('projectRepo')}<Input required placeholder="owner/repo" value={repo}
           aria-label={t('projectRepo')} autoCapitalize="none" spellCheck={false} onChange={event => setRepo(event.target.value)} /></label>
-        <ProjectChatField value={chat} onChange={setChat} bound={new Set(data?.projects.map(project => project.chatId))} />
+        <ProjectChatField value={chat} onChange={setChat} bound={new Set([
+          ...(data?.projects.map(project => project.chatId) ?? []), data?.sharedFeishu?.chatId ?? '',
+        ])} />
         <div><Button type="submit" variant="primary" disabled={!repo.trim() || !chat}>{t(parallel ? 'projectRegisterOnly' : 'projectAddSwitch')}</Button></div>
       </fieldset>
     </form>}

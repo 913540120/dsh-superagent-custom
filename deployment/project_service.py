@@ -23,6 +23,15 @@ LOCK = Path("/run/superagent-repository-switch.lock")
 MUTATIONS = threading.Lock()
 # Read the installed unit's path before the unprivileged controller clears its environment.
 WORKER_POOL = os.environ.get("DSH_SUPERAGENT_WORKER_POOL")
+ROUTING_CONFIG = os.environ.get("DSH_SUPERAGENT_FEISHU_ROUTING_CONFIG")
+
+
+def shared_feishu():
+    if not ROUTING_CONFIG:
+        return None
+    config = json.loads(Path(ROUTING_CONFIG).read_text(encoding="utf-8"))
+    return {"chatId": config["chatId"], "chatName": config.get("chatName") or config["chatId"],
+            "repositories": [p["repository"] for p in config["projects"]]}
 
 
 def global_workers():
@@ -257,11 +266,17 @@ class Controller:
         workers = global_workers()
         if workers is not None:
             result["globalWorkers"] = workers
+        shared = shared_feishu()
+        if shared:
+            result["sharedFeishu"] = shared
         return result
 
     def register(self, repository, chat_id):
         if not switch.valid_slug(repository) or not valid_chat(chat_id):
             raise ValueError("请输入 owner/repo 格式的仓库并选择有效的飞书群。")
+        shared = shared_feishu()
+        if shared and shared["chatId"] == chat_id:
+            raise ValueError("该群已作为多个项目的共享群，请选择项目的专属群。")
         slug, repo_id = switch.inspect_repository(repository)
         chat = inspect_chat(chat_id)
         # Serialize the final adoption check with CLI/panel switches.
@@ -272,7 +287,7 @@ class Controller:
                 settings = project_settings(state)
                 if not never_bound(settings):
                     check_pair(settings, chat_id, switch.LARK)
-                check_group_history(state, chat_id)
+                check_group_history(state, chat_id, slug)
             return self.registry.register(slug, repo_id, chat)
 
     def start(self, repository):

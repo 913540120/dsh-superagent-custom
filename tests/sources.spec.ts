@@ -3,7 +3,8 @@ import { Engine, MemoryRepositories, key, type Assessor, type Executor, type Thr
 import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, feishuTime, feishuTrigger, historyEvent }
   from '../src/sources/feishu.ts'
 import { KV } from '../src/kv.ts'
-import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
+import { apply as applyFeishu, pollThreads as pollFeishuThreads, routedFeishuKind } from '../src/sources/feishu.ts'
+import { SharedFeishuRouting } from '../src/sources/feishu-routing.ts'
 import { refreshChatNames, runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
@@ -24,6 +25,52 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const MEMBER = 'ou_alice'
+it('dispatches central history through the satellite inbox and restricts admissions, reads and outbound replies by project', async () => {
+  const h = host()
+  const dir = mkdtempSync(join(tmpdir(), 'feishu-routing-'))
+  const stop = new AbortController()
+  const chat = 'oc_shared', since = '2026-01-01T00:00:00Z'
+  const route = new SharedFeishuRouting(join(dir, 'route.sqlite'), { chatId: chat, since, projects:
+    ['acme/widgets', 'acme/other'].map(repository => ({ repository, allowedUsers: [MEMBER, 'ou_removed'] })) })
+  const kind = routedFeishuKind(route, () => h.deployment.repository)
+  const config = kind.schema.parse({ chats: [{ chatId: 'oc_dedicated', listen: 'mentions' }], directMessages: false })
+  const receive = vi.fn(() => 'stored' as const)
+  let worker: Promise<void> | undefined
+  try {
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    vi.stubEnv('DSH_SUPERAGENT_FEISHU_INGRESS', 'off')
+    const history = ['widgets', 'other', 'removed'].map((part, idx) => ({
+      message_id: 'om_' + part, chat_id: chat, create_time: String(Date.parse(since) + 1000 + idx),
+      sender: { id: idx === 2 ? 'ou_removed' : MEMBER, sender_type: 'user' },
+      body: { content: JSON.stringify({ text: idx === 2 ? 'widgets README' : part + ' README' }) },
+      mentions: [{ id: 'ou_bot' }],
+    }))
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const reads = vi.spyOn(h.commands, 'lark').mockResolvedValue({ items: history, has_more: false })
+    await backfillChat(h, chat, false, since, new Date().toISOString(), stop.signal, undefined, route)
+    expect(reads).toHaveBeenCalledTimes(1)
+    expect(h.receive).not.toHaveBeenCalled()
+    const [own] = route.pending('acme/widgets'), [other] = route.pending('acme/other')
+    expect(kind.scope!(own!, config).listened).toBe(true)
+    expect(kind.scope!(other!, config).listened).toBe(false)
+    expect(kind.threadContext!.available!(other!, config)).toBe(false)
+    expect(kind.channel!.allowed!(own!.channel!.address, config)).toBe(true)
+    expect(kind.channel!.allowed!(other!.channel!.address, config)).toBe(false)
+    worker = runFeishu({ ...h, receive }, stop.signal, route)
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1))
+    expect(receive.mock.calls[0]).toEqual([own])
+    expect(route.pending('acme/widgets')).toEqual([])
+    expect(route.pending('acme/other')).toEqual([other])
+    expect(reads).toHaveBeenCalledTimes(1)
+  } finally {
+    stop.abort()
+    await worker
+    route.close()
+    h.store.close()
+    rmSync(dir, { recursive: true, force: true })
+    vi.unstubAllEnvs()
+  }
+})
 function host(overrides: Partial<SourceContextDeps> = {}) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
   const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })

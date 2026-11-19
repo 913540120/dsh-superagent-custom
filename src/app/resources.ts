@@ -68,6 +68,7 @@ export interface ResourceHost {
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
+  sharedFeishuAllowed(trigger: Trigger): boolean
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
 }
 export interface MainResourceHost extends ResourceHost {
@@ -99,7 +100,9 @@ const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => 
   if (!found) throw new UserError('unknownTrigger')
   if (found.source === 'feishu') {
     const binding = host.store.settings().sources.feishu
-    if (!projectChatAllowed(binding?.enabled ? binding.config : undefined, found.meta.chatId, found.meta.direct)) {
+    const allowed = found.meta.sharedFeishuRoot ? host.sharedFeishuAllowed(found)
+      : projectChatAllowed(binding?.enabled ? binding.config : undefined, found.meta.chatId, found.meta.direct)
+    if (!allowed) {
       throw new UserError('unknownTrigger')
     }
   }

@@ -4,7 +4,39 @@
 
 「查看历史工单」打开该项目已结束的工单。点开工单可以查看关联的 Worker 会话记录。主项目继续使用原端口 3082，其他项目的请求由主面板转发到服务器回环端口，使用原 SSH 隧道即可。
 
-每个在线项目可以从自己的 GitHub 仓库接收任务。当前阶段由主项目保持飞书接收连接。其他项目保留旧飞书工单和会话。
+每个在线项目可以从自己的 GitHub 仓库接收任务。主项目保持飞书长连接，并把共享群中已选定仓库的话题交给对应项目。项目页会显示各项目加入的共享派单群。
+
+## 在同一个飞书群派单
+
+在配置的共享群新发一条消息，从候选列表 @ 机器人，并写上项目名和任务。例如 `@SuperAgent 编程助手 项目：tftagent 请核对 README 第一行。` 另一条独立消息可以指定 `项目：agentarts-sdk-python`。项目名也可以写完整的 `owner/repo`。每条新消息只指定一个项目。
+
+在原消息下点「回复话题」即可继续追问，无需重写项目名。话题会记住所属项目和工单，已正常完成的工单可以在原 Worker 会话继续。两个仓库共用整机 Worker 名额。
+
+### 部署共享群
+
+1. 选择一个机器人已经加入、未登记为任何项目专属群的飞书群。核对它的 `chat_id` 和每个项目允许派活的用户 `open_id`。
+2. 在服务器建立 `/etc/superagent/shared-feishu.json`，仅允许管理员写入，允许 SuperAgent 服务用户读取。下面的占位值须替换为实际值，`since` 使用启用该群的 UTC 时间。
+
+```json
+{
+  "chatId": "oc_GROUP",
+  "chatName": "SuperAgent 多项目群",
+  "since": "2026-11-19T09:00:00.000Z",
+  "projects": [
+    { "repository": "913540120/tftagent", "allowedUsers": ["ou_USER"] },
+    { "repository": "913540120/agentarts-sdk-python", "allowedUsers": ["ou_USER"] }
+  ]
+}
+```
+
+3. 建立 `/etc/superagent/shared-feishu.env` 并设置以下两项。主服务、附加项目和项目控制器的 systemd 配置都会读取该文件。
+
+```ini
+DSH_SUPERAGENT_FEISHU_ROUTING_CONFIG=/etc/superagent/shared-feishu.json
+DSH_SUPERAGENT_FEISHU_ROUTING_DB=/home/superagent/.dsh/project-manager/feishu-routing.sqlite
+```
+
+4. 排空并暂停项目，在维护窗口加载配套的扩展、控制器与 systemd 配置并重启服务。确认项目页列出的共享群名，再恢复接单。修改派活名单时，同时检查共享群配置和项目当前的飞书授权。保存配置后重启相关服务。备份时一起保存配置文件、路由数据库和各项目业务状态。回退到早期版本前，先保存升级后产生的工单、消息和会话。
 
 ## 全机 Worker 名额
 
