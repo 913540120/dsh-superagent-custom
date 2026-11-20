@@ -1,6 +1,6 @@
 import { request } from 'node:http'
 import { z } from 'zod'
-import type { ApiResponse } from './api.ts'
+import type { ApiResponse, Project } from './api.ts'
 
 export const projectManagementEnabled = () => process.env.DSH_SUPERAGENT_MANAGED_PROJECTS === '1'
 const socketPath = '/run/superagent-projects.sock'
@@ -17,14 +17,28 @@ export class ProjectControllerError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
 }
 
+function requireController(): void {
+  if (!projectManagementEnabled()) throw new ProjectControllerError(404, 'Project management is disabled on this deployment.')
+}
+
 /** Only registered operations reach the controller. Clients supply data, never a socket, port or command. */
 export async function controllerRequest<K extends keyof typeof endpoints>(route: K, value?: unknown): Promise<ApiResponse<K>> {
-  if (!projectManagementEnabled()) throw new ProjectControllerError(404, 'Project management is disabled on this deployment.')
+  requireController()
   const body = route === 'POST projects/register' ? JSON.stringify(register.parse(value))
     : route.startsWith('POST ') ? JSON.stringify(select.parse(value)) : undefined
+  return requestController(endpoints[route], body)
+}
+
+/** Resolve one registered runtime without probing unrelated services. */
+export async function controllerProject(id: string): Promise<Project> {
+  requireController()
+  return requestController(`/projects/${encodeURIComponent(id)}`)
+}
+
+function requestController<T>(path: string, body?: string): Promise<T> {
   return new Promise((resolve, reject) => {
     const fail = () => reject(new ProjectControllerError(503, 'Project controller unavailable.'))
-    const req = request({ socketPath, path: endpoints[route], method: body ? 'POST' : 'GET',
+    const req = request({ socketPath, path, method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {} }, res => {
       let size = 0
       const chunks: Buffer[] = []
@@ -37,7 +51,7 @@ export async function controllerRequest<K extends keyof typeof endpoints>(route:
       res.on('end', () => {
         try {
           const result = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) resolve(result as ApiResponse<K>)
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) resolve(result as T)
           else reject(new ProjectControllerError(res.statusCode ?? 503, typeof result?.error === 'string' ? result.error : 'Project request failed.'))
         } catch { fail() }
       })

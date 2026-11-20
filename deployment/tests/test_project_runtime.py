@@ -76,6 +76,44 @@ class ParallelProjects(unittest.TestCase):
                 runtime.install_instance(self.base / "alternative", state, runtime.FIRST_PORT)
             self.assertFalse((self.base / "alternative").exists())
 
+    def test_first_start_of_new_repository_installs_an_empty_session_store(self):
+        template = self.base / "primary"
+        make_source(template)
+        state = self.base / "new-state"
+        instances = self.base / "instances"
+        locations = (state, self.base / "clone", self.base / "work")
+        legacy = self.base / "old-sessions"
+        (legacy / "primary-work" / "worker-old-ticket").mkdir(parents=True)
+        with patch.object(runtime.switch, "ORIGINAL", template), \
+                patch.object(runtime.switch, "locations", return_value=locations), \
+                patch.object(runtime.switch, "inspect_repository", return_value=("org/b", 20)), \
+                patch.object(runtime.switch, "clone_repo"), patch.object(runtime.switch, "check_clone"), \
+                patch.object(runtime, "INSTANCES", instances), patch.object(runtime, "LEGACY_SESSIONS", legacy):
+            self.assertEqual(runtime.prepare(self.b, runtime.FIRST_PORT, template), state)
+            instance = instances / "20"
+            self.assertTrue((instance / "runtime.yml").is_file())
+            self.assertTrue((instance / "storages").is_dir())
+            self.assertEqual(list((instance / "sessions").iterdir()), [])
+            preserved = instance / "storages" / "existing.json"
+            preserved.write_text("{}")
+            self.assertEqual(runtime.prepare(self.b, runtime.FIRST_PORT, template), state)
+            self.assertEqual(preserved.read_text(), "{}")
+
+    def test_incomplete_historical_database_is_not_treated_as_new(self):
+        state = self.base / "history"
+        make_source(state)
+        with closing(sqlite3.connect(state / "orchestrator.sqlite")) as db, db:
+            db.execute("DROP TABLE ticket")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: ticket"):
+            runtime.session_ids(state)
+        # Even if the master and all business tables have been lost, a cursor records prior activity.
+        with closing(sqlite3.connect(state / "orchestrator.sqlite")) as db, db:
+            db.execute("DELETE FROM kv WHERE key='master-id'")
+            for table in ("trigger", "thread", "outbox", "effect"):
+                db.execute(f"DROP TABLE {table}")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: ticket"):
+            runtime.session_ids(state)
+
     def test_spectating_is_read_only_and_each_online_repo_reports_its_own_port(self):
         b_port = self.registry.reserve_port("20")
         primary = manager.switch.locations("org/a", 10)[0]
@@ -92,6 +130,38 @@ class ParallelProjects(unittest.TestCase):
         self.assertEqual([p["runtime"]["paused"] for p in first["projects"]], [False, True])
         self.assertEqual([x[2] for x in lookups], ["org/a", "org/b", "org/a", "org/b"])
         self.assertEqual(self.control.mock_calls, [])
+
+    def test_proxy_lookup_probes_only_the_requested_project_as_the_registry_grows(self):
+        primary = manager.switch.locations("org/a", 10)[0]
+        selected_port = self.registry.reserve_port("20")
+        selected_state = manager.switch.locations("org/b", 20)[0]
+        with patch.object(manager, "snapshot_config", return_value=(b"", primary)), \
+                patch.object(manager, "ready_view", return_value={"paused": False}) as probe:
+            count = 2
+            for total in (2, 4, 8):
+                while count < total:
+                    count += 1
+                    self.registry.register(f"org/repo{count}", count, {"chatId": f"oc_{count}", "chatName": str(count)})
+                    self.registry.reserve_port(str(count))
+                with self.subTest(projects=total):
+                    probe.reset_mock()
+                    handler = Mock(path="/projects/20")
+                    handler.server.controller = self.controller
+                    manager.Handler.route(handler, mutation=False)
+                    handler.send_json.assert_called_once()
+                    status, project = handler.send_json.call_args.args
+                    self.assertEqual(status, 200)
+                    self.assertEqual(project["repository"], "org/b")
+                    self.assertEqual(project["runtime"]["port"], selected_port)
+                    probe.assert_called_once_with(selected_port, selected_state, "org/b")
+            probe.reset_mock()
+            handler.path = "/projects/999"
+            manager.Handler.route(handler, mutation=False)
+            handler.send_json.assert_called_with(404, {"error": "Unknown project"})
+            probe.assert_not_called()
+            probe.return_value = None
+            self.assertEqual(self.controller.status("20")["runtime"]["status"], "offline")
+            probe.assert_called_once_with(selected_port, selected_state, "org/b")
 
     def test_enable_only_starts_registered_satellite_and_retry_keeps_running_worker(self):
         primary = manager.switch.locations("org/a", 10)[0]

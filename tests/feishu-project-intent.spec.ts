@@ -12,6 +12,14 @@ const matches = (taskEvidence: string, profileEvidence: string) => [
 const response = (rows: ReturnType<typeof matches>) => JSON.stringify({ decision: 'route', matches: rows })
 const unclear = { method: 'clarify' }
 
+it.each(['', '【Q4-HEAD-1120B】'])('accepts ordinary requests with or without the optional audit tag %j', async tag => {
+  const bot = 'SuperAgent 编程助手'
+  const ask = (request: string) => classifyProjectIntent('@' + bot + ' ' + tag + request, projects, undefined, undefined, bot)
+  expect(await ask('帮我查 AgentArtsRuntimeApp 在哪里定义')).toEqual({ method: 'profile', repository: 'owner/sdk' })
+  expect(await ask('帮我查云顶之弈的阵容统计')).toEqual({ method: 'profile', repository: 'owner/tft' })
+  expect(await ask('请读取 README 第一行')).toEqual(unclear)
+})
+
 it('routes a distinctive configured subject locally but not a substring or collision', async () => {
   const advisor = vi.fn(async () => '')
   expect(await classifyProjectIntent('请查云顶之弈最近版本常见搭配', projects, advisor)).toEqual({ repository: 'owner/tft', method: 'profile' })

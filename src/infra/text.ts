@@ -46,7 +46,9 @@ export function withoutWorkerHeadMetadata(text: string): string {
     quotedNext = fileQuoteLead.test(line)
     if (quoted) { inHead = false; return true }
     const { labelled, parts } = headLineParts(line)
-    const metadata = parts.length > 0 && parts.every(part => historyResult.test(part) || (labelled && (headValue.test(part) || syncResult.test(part))))
+    // An ordinary finding such as "No changes" carries no Git meaning outside a HEAD or prior-check context.
+    const headContext = labelled || inHead || parts.some(part => part.search(previousCheck) >= 0)
+    const metadata = headContext && parts.length > 0 && parts.every(part => historyResult.test(part) || (labelled && (headValue.test(part) || syncResult.test(part))))
     if (inHead && !labelled && !metadata && parts.some(part => historyResult.test(part))) {
       throw new Error('Separate the HEAD comparison from the task findings. The host supplies the verified comparison.')
     }
@@ -57,6 +59,8 @@ export function withoutWorkerHeadMetadata(text: string): string {
 /** Identifies checkout history presented as a worker finding. File quotations, HTTP verbs and Git command arguments remain valid. */
 export function hasHeadHistoryClaim(text: string): boolean {
   const prose = text.normalize('NFKC')
+    .split(/\r?\n/u).map((line, i, lines) =>
+      i > 0 && fileQuoteLead.test(lines[i - 1]!) && /^\s*(?:>\s+|#{1,6}\s+)/u.test(line) ? '' : line).join('\n')
     .replace(/(?:第一行|原文|标题|first line|heading)(?:\s*(?:是|为|is|reads|[:：]))*\s*[\x60"「“][^\x60"」”\n]*[\x60"」”]/giu, ' ')
     .replace(/\x60(?:git\s+\w+|#)[^\x60\n]*\x60/giu, ' ')
     .replace(/\b(?:HTTP[\s/]+HEAD|HEAD[\s-]+(?:request|method|handler|endpoint)s?)\b|HEAD\s*(?:请求|方法|接口)/giu, 'HTTP')

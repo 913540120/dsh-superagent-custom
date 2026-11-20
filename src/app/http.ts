@@ -30,7 +30,7 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
-import { controllerRequest, ProjectControllerError, projectManagementEnabled } from './project-controller.ts'
+import { controllerProject, controllerRequest, ProjectControllerError, projectManagementEnabled } from './project-controller.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -273,8 +273,8 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (selected !== undefined) {
           if (typeof selected !== 'string' || !/^\d{1,20}$/.test(selected) || expected !== undefined
             || url.pathname.startsWith('/orchestrator/api/projects')) throw new RouteError(400, 'Invalid project selection')
-          const project = (await controllerRequest('GET projects')).projects.find(item => item.repositoryId === selected)
-          if (!project) throw new RouteError(404, 'Unknown project')
+          const project = await controllerProject(selected)
+          if (project.repositoryId !== selected) throw new ProjectControllerError(409, 'The controller returned a different project.')
           const instance = project.runtime
           if (instance?.status !== 'online' || !instance.port) throw new ProjectControllerError(503, 'The selected project is offline.')
           if (instance.port === ctx.webServer.port) {

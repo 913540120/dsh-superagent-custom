@@ -1,12 +1,13 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import { GlobalWorkerPool } from '../src/executor/global-worker-pool.ts'
+import { KV } from '../src/kv.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
-import { waitUntil } from './fixtures/async.ts'
+import { deferred, waitUntil } from './fixtures/async.ts'
 
 let root: string, other: GlobalWorkerPool, h: Host
 beforeEach(async () => {
@@ -37,6 +38,111 @@ it('keeps a third assignment pending, then automatically starts its original ass
   expect(h.runtime.store.tickets.get(queued.ticket.id)?.assignments).toMatchObject([{ id: assignment.id, state: 'running' }])
   expect(h.runtime.executor.activeCount()).toBe(2)
 }, 15_000)
+
+it('starts a second preparation while the first holds one of the two shared seats', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 2, prepare: 'make worktree' } })
+  const first = feishu('first', '@bot first'), second = feishu('second', '@bot second')
+  h.runtime.receive(first)
+  h.runtime.receive(second)
+  await h.runtime.idle()
+  const prepared = deferred()
+  h.hooks.prepare = prepared.promise
+  const preparing = () => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length
+  try {
+    await h.route({ kind: 'accept', trigger_id: first.id, title: 'First', worktree_name: 'first', acknowledgement: 'Received.' })
+    await waitUntil(() => preparing() === 1)
+    await h.route({ kind: 'accept', trigger_id: second.id, title: 'Second', worktree_name: 'second', acknowledgement: 'Received.' })
+    await vi.waitFor(() => expect(preparing()).toBe(2))
+    expect(other.tryAcquire('third')).toBe(false)
+  } finally {
+    prepared.resolve()
+    await h.runtime.idle()
+  }
+})
+
+it('releases a failed preparation so another project can use its seat', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'make worktree' } })
+  expect(other.tryAcquire('already working')).toBe(true)
+  const prepare = deferred()
+  h.hooks.prepare = prepare.promise
+  const pending = h.acceptedTicket(feishu('prepare', '@bot read this repository'))
+  try {
+    await waitUntil(() => h.subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh'))
+    expect(other.tryAcquire('waiting')).toBe(false)
+  } finally { prepare.reject(new Error('Checkout failed')) }
+  const { ticket } = await pending
+  expect(ticket.assignments[0]?.report?.state).toBe('failed')
+  await waitUntil(() => other.tryAcquire('waiting'))
+})
+
+it('aborts preparation on a committed stop and holds the seat until the subprocess exits', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'make worktree' } })
+  expect(other.tryAcquire('active')).toBe(true)
+  const prepare = deferred()
+  h.hooks.prepare = prepare.promise
+  const pending = h.acceptedTicket(feishu('slow', '@bot review this file'))
+  try {
+    const prepareCall = () => h.subprocess.spawn.mock.calls.find(([spec]) => spec.argv[0] === 'sh')
+    await waitUntil(() => !!prepareCall())
+    const { signal } = prepareCall()![0] as { argv: readonly string[]; signal: AbortSignal }
+    const ticketId = h.runtime.store.tickets.list()[0]!.id
+    expect(() => h.runtime.store.atomic(() => {
+      h.runtime.engine.stopTicket(ticketId)
+      throw new Error('rolled back')
+    })).toThrow('rolled back')
+    expect(signal.aborted).toBe(false)
+    h.runtime.engine.stopTicket(ticketId)
+    expect(signal.aborted).toBe(true)
+    expect(other.tryAcquire('waiting')).toBe(false)
+  } finally { prepare.resolve() }
+  const { ticket, sessionId } = await pending
+  expect(ticket.ended?.outcome).toBe('stopped')
+  expect(h.agents.has(sessionId)).toBe(false)
+  await waitUntil(() => other.tryAcquire('waiting'))
+})
+
+it.each([false, true])('preserves incomplete workspaces through retries (legacy failed launch: %s)', async legacy => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'make worktree' } })
+  const prepare = deferred()
+  h.hooks.prepare = prepare.promise
+  const pending = h.acceptedTicket(feishu('incomplete', '@bot review this checkout'))
+  const prepareCount = () => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length
+  try {
+    await waitUntil(() => prepareCount() === 1)
+    const workspace = h.runtime.store.tickets.list()[0]!.execution!.directory
+    mkdirSync(workspace, { recursive: true })
+    writeFileSync(join(workspace, 'notes.txt'), 'partial checkout')
+  } finally { prepare.reject(new Error('Checkout interrupted')) }
+  const { ticket, sessionId } = await pending
+  const workspace = ticket.execution!.directory
+  const marker = KV.executor.preparing(ticket.id)
+  expect(ticket.assignments[0]?.report?.state).toBe('failed')
+  expect(h.runtime.store.get(marker)).toBe(workspace)
+  if (legacy) h.runtime.store.delete(marker)
+  h.hooks.prepare = undefined
+  for (let attempt = 0; attempt < 2; attempt++) {
+    h.runtime.engine.retryTicket(ticket.id)
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(ticket.id)?.assignments.at(-1)?.report).toMatchObject({
+      state: 'blocked', summary: expect.stringContaining('Its files have been preserved'),
+    })
+    expect(h.agents.has(sessionId)).toBe(false)
+    expect(prepareCount()).toBe(1)
+    expect(readFileSync(join(workspace, 'notes.txt'), 'utf8')).toBe('partial checkout')
+  }
+  // The operator preserves the partial work and gives preparation a clean path.
+  renameSync(workspace, workspace + '-saved')
+  h.runtime.engine.retryTicket(ticket.id)
+  await h.runtime.idle()
+  expect(prepareCount()).toBe(2)
+  expect(h.agents.get(sessionId)?.status).toBe('running')
+  expect(h.runtime.store.get(marker)).toBeUndefined()
+  expect(readFileSync(join(workspace + '-saved', 'notes.txt'), 'utf8')).toBe('partial checkout')
+})
 
 it('retains a seat until shell work ends and gates a direct session step when both seats are occupied', async () => {
   expect(other.tryAcquire('A')).toBe(true)

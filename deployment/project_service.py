@@ -141,6 +141,13 @@ class Registry:
         with self.db() as db:
             return [dict(row) for row in db.execute("SELECT * FROM projects ORDER BY repository")]
 
+    def project_runtime_rows(self, project_id=None):
+        query = "SELECT p.*, r.port, r.wanted FROM projects p LEFT JOIN projectRuntime r USING(repositoryId)"
+        with self.db() as db:
+            if project_id is not None:
+                return [dict(row) for row in db.execute(query + " WHERE p.repositoryId=?", (project_id,))]
+            return [dict(row) for row in db.execute(query + " ORDER BY p.repository")]
+
     def project(self, repository):
         with self.db() as db:
             row = db.execute("SELECT * FROM projects WHERE repository=?", (repository,)).fetchone()
@@ -237,18 +244,17 @@ class Controller:
         self.launch = threading.Lock()
         self.control_lock = threading.Lock()
 
-    def status(self):
+    def status(self, project_id=None):
         primary = snapshot_config(switch.PROFILE)[1]
-        states = self.registry.runtimes()
         operation = self.registry.operation()
         current = None
         projects = []
-        for project in self.registry.projects():
-            slug, project_id = project["repository"], project["repositoryId"]
-            state = switch.locations(slug, int(runtime.numeric_id(project_id)))[0]
+        for project in self.registry.project_runtime_rows(project_id):
+            slug = project["repository"]
+            state = switch.locations(slug, int(runtime.numeric_id(project["repositoryId"])))[0]
             main = state == primary
-            record = states.get(project_id)
-            port = runtime.PRIMARY_PORT if main else record["port"] if record else None
+            recorded_port, wanted = project.pop("port"), project.pop("wanted")
+            port = runtime.PRIMARY_PORT if main else recorded_port
             active = ready_view(port, state, slug) if port else None
             info = {"primary": main, "port": None, "status": "offline", "paused": None}
             if active is not None:
@@ -259,9 +265,11 @@ class Controller:
                 info["status"] = "starting" if operation["status"] == "running" else "failed"
                 if operation.get("error"):
                     info["error"] = operation["error"]
-            elif main or (record and record["wanted"]):
+            elif main or wanted:
                 info.update(status="failed", error="项目运行实例未就绪，稍后可重试。")
             projects.append({**project, "runtime": info})
+        if project_id is not None:
+            return projects[0] if projects else None
         result = {"mode": "parallel", "current": current, "projects": projects, "operation": operation}
         workers = global_workers()
         if workers is not None:
@@ -384,6 +392,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("无效请求。")
             if not mutation and self.path == "/projects":
                 result, status = controller.status(), 200
+            elif not mutation and (selected := re.fullmatch(r"/projects/([0-9]{1,20})", self.path)):
+                result = controller.status(selected[1])
+                result, status = (result, 200) if result else ({"error": "Unknown project"}, 404)
             elif not mutation and self.path == "/chats":
                 result, status = {"chats": list_chats()}, 200
             elif mutation and self.path == "/projects/register" and set(body) == {"repository", "chatId"}:

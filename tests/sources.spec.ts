@@ -67,6 +67,57 @@ it('routes an unnamed task, asks once in its own topic and recovers an unmention
     expect(route.pendingQuestions()).toHaveLength(0)
   } finally { route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+it('rotates unanswered topic history after a restart, retaining skipped and failed cursors and recovering a late choice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'feishu-choice-history-'))
+  const statePath = join(dir, 'state.sqlite'), routePath = join(dir, 'route.sqlite'), chat = 'oc_shared'
+  const at = '2026-01-10T10:00:00Z', previous = '2026-10-25T08:00:00Z'
+  const manifest = { chatId: chat, since: at, intentSince: at, projects: [{ repository: 'acme/widgets', allowedUsers: [MEMBER] }] }
+  let h = host({}, statePath), routing = new SharedFeishuRouting(routePath, manifest)
+  const roots = Array.from({ length: 17 }, (_, i) => 'om_root_' + String(i).padStart(2, '0'))
+  const thread = (root: string) => 'omt_' + root
+  const rounds = ['2026-11-20T13:00:00Z', '2026-11-20T13:01:00Z', '2026-11-20T13:02:00Z']
+  const late = roots[16]!, bad = roots[0]!
+  const scan = async (round: number) => {
+    const reads = new Map<string, string>()
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      const { container_id: id, start_time: from } = JSON.parse(args.at(-1)!) as { container_id: string; start_time: string }
+      reads.set(id, from)
+      if (id === thread(bad)) throw new Error('topic temporarily unavailable')
+      if (round === 2 && id === thread(late)) return { items: [{ message_id: 'om_late_choice', chat_id: chat,
+        thread_id: id, create_time: rounds[1], sender: { id: MEMBER, sender_type: 'user' }, body: { content: '{"text":"widgets"}' } }] }
+      return { items: [] }
+    })
+    const errors = await backfillChat(h, chat, false, rounds[Math.max(0, round - 1)]!, rounds[round]!, new AbortController().signal, undefined, routing)
+    expect(errors).toHaveLength(reads.has(thread(bad)) ? 1 : 0)
+    expect(lark.mock.calls.length).toBe(9) // One chat page, eight distinct pending topics, including failures.
+    lark.mockRestore()
+    return reads
+  }
+  try {
+    for (const root of roots) {
+      routing.route(feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: root, root_id: root, thread_id: thread(root),
+        content: '请读 README', sender_type: 'user', sender_id: MEMBER, create_time: at, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!)
+      routing.resolveIntent(root, null)
+      routing.ackQuestion(root, 'om_question_' + root, thread(root))
+    }
+    // A topic discovered through ordinary group history must still respect the shared clarification budget.
+    h.state.set(KV.feishu.topics(chat), Object.fromEntries(roots.map(root => [thread(root), rounds[0]!])))
+    h.state.set(KV.feishu.choices(chat), { [late]: previous })
+    const first = await scan(0)
+    expect([...first.keys()]).toEqual([chat, ...roots.slice(0, 8).map(thread)])
+    routing.close(); h.store.close()
+    h = host({}, statePath); routing = new SharedFeishuRouting(routePath, manifest)
+    const second = await scan(1)
+    expect([...second.keys()]).toEqual([chat, ...roots.slice(8, 16).map(thread)])
+    const third = await scan(2)
+    const seconds = (value: string) => String(Math.floor(Date.parse(value) / 1000))
+    expect(third.get(thread(late))).toBe(seconds(previous))
+    expect(third.get(thread(bad))).toBe(seconds(at))
+    expect(third.get(thread(roots[1]!))).toBe(seconds(cursorAt(rounds[0]!)))
+    expect(routing.pending('acme/widgets').map(item => item.meta.messageId)).toEqual([late])
+  } finally { routing.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
 it('recovers a bot question sent before an ingress restart without sending it twice after platform deduplication expires', async () => {
   const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-ask-retry-'))
   const chat = 'oc_shared', since = '2026-01-01T00:00:00Z', signal = new AbortController().signal, path = join(dir, 'route.sqlite')
@@ -169,8 +220,8 @@ it('dispatches central history through the satellite inbox and restricts admissi
     vi.unstubAllEnvs()
   }
 })
-function host(overrides: Partial<SourceContextDeps> = {}) {
-  const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
+function host(overrides: Partial<SourceContextDeps> = {}, path = join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite')) {
+  const store = new Store(path)
   const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })
   store.saveSettings(settings)
   const board = new HealthBoard()

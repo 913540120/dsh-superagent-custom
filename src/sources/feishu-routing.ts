@@ -4,6 +4,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { key, type Trigger } from '../core/index.ts'
+import { contextualProjectMention } from './feishu-project-intent.ts'
 import { feishuThreadId, feishuTriggerId } from './feishu-trigger.ts'
 
 const Project = z.object({
@@ -21,27 +22,34 @@ export type SharedFeishuConfig = z.infer<typeof Manifest>
 // A project token may be surrounded by Chinese text or punctuation. Keep ASCII repository characters and slashes together
 // so a suffix of a longer name, or an unregistered owner's repo of the same name, cannot become a selector.
 function explicitProject(text: string, projects: SharedFeishuConfig['projects']) {
-  const tokens = new Set((text.toLowerCase().match(/[a-z0-9_.\/-]+/g) ?? []).map(word => word.replace(/\.+$/, '')))
+  const lower = text.toLowerCase()
+  const labels = [...lower.matchAll(/项目\s*[:：]\s*([a-z0-9_.\/-]*)/g)]
+  if (labels.length) {
+    const label = labels[0]!
+    if (labels.length !== 1 || contextualProjectMention(lower, label.index, label[0].length)) return { attempted: true }
+    const selector = label[1]!.replace(/\.+$/, '')
+    const matches = projects.filter(({ repository }) =>
+      [repository.toLowerCase(), repository.split('/')[1]!.toLowerCase()].includes(selector))
+    return { attempted: true, selected: matches.length === 1 ? matches[0] : undefined }
+  }
+  const mentions = [...lower.matchAll(/[a-z0-9_.\/-]+/g)].map(match => ({ token: match[0].replace(/\.+$/, ''), at: match.index }))
+  const tokens = new Set(mentions.map(mention => mention.token))
   const matches = projects.filter(({ repository }) => {
     const slug = repository.toLowerCase()
     return tokens.has(slug) || tokens.has(slug.split('/')[1]!)
   })
-  const named = /项目\s*[:：]/.test(text)
   const foreign = [...tokens].some(token => token.includes('/') && !projects.some(p => p.repository.toLowerCase() === token) &&
     projects.some(p => p.repository.split('/')[1]!.toLowerCase() === token.split('/').at(-1)))
   if (foreign) return { attempted: true }
-  if (matches.length !== 1) return { attempted: named || matches.length > 0 }
-  const selected = matches[0]!
-  // A misspelled named selector must not silently pick a different repository mentioned later in the request.
-  for (const match of text.toLowerCase().matchAll(/项目\s*[:：]\s*([a-z0-9_.\/-]+)/g)) {
-    if (![selected.repository.toLowerCase(), selected.repository.split('/')[1]!.toLowerCase()].includes(match[1]!)) return { attempted: true }
-  }
-  return { attempted: true, selected }
+  if (matches.length !== 1) return { attempted: matches.length > 0 }
+  const selected = matches[0]!, slug = selected.repository.toLowerCase(), short = slug.split('/')[1]!
+  const direct = mentions.some(({ token, at }) => (token === slug || token === short) && !contextualProjectMention(lower, at, token.length))
+  return { attempted: true, selected: direct ? selected : undefined }
 }
 const id = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 ? value : undefined
 
 type ProjectEntry = SharedFeishuConfig['projects'][number]
-interface Resolution { rootId: string; sender: string; at: number; state: string; payload: string | null; threadId: string | null; method: string | null }
+interface Resolution { rootId: string; sender: string; at: number; state: string; payload: string | null; threadId: string | null; questionId: string | null; method: string | null }
 const choiceName = (text: string) =>
   /^(?:项目\s*[:：]\s*|选择\s*)?([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)[。！!]?$/i.exec(text.trim())?.[1]?.toLowerCase()
 
@@ -197,15 +205,20 @@ export class SharedFeishuRouting {
       this.defer(trigger, canonical, parent, thread)
       return
     }
+    if (decision && this.db.prepare('SELECT 1 FROM feishu_control WHERE chatId=? AND messageId=?').get(chatId, message)) return
     if (decision?.method === 'confirmed' && message !== canonical) {
       const choice = choiceName(trigger.text)
       if (choice && projects.some(p => p.repository.toLowerCase() === choice || p.repository.split('/')[1]!.toLowerCase() === choice)) {
-        this.db.prepare('INSERT OR IGNORE INTO feishu_control VALUES (?,?,?)').run(chatId, message, canonical)
-        this.forgetDeferred(message)
-        return { root: null }
+        // An unanchored repeat before the target receives the original task cannot answer a later worker question.
+        const repeatsChoice = parent ? parent === decision.questionId : this.db.prepare(
+          'SELECT 1 FROM feishu_message WHERE chatId=? AND messageId=? AND payload IS NOT NULL').get(chatId, canonical)
+        if (repeatsChoice) {
+          this.db.prepare('INSERT OR IGNORE INTO feishu_control VALUES (?,?,?)').run(chatId, message, canonical)
+          this.forgetDeferred(message)
+          return { root: null }
+        }
       }
     }
-    if (decision && this.db.prepare('SELECT 1 FROM feishu_control WHERE chatId=? AND messageId=?').get(chatId, message)) return
     const owner = this.db.prepare('SELECT repository FROM feishu_topic WHERE chatId=? AND rootId=?').get(chatId, canonical)
     const project = projects.find(p => p.repository.toLowerCase() === String(owner?.repository).toLowerCase())
     this.forgetDeferred(message)
@@ -246,7 +259,7 @@ export class SharedFeishuRouting {
     this.drain([trigger])
   }
 
-  private outstanding(states: string[], limit = Infinity) {
+  private outstanding(states: string[], limit: number) {
     if (!this.config.intentSince) return []
     const result: { row: Resolution; projects: ProjectEntry[] }[] = []
     const statesSql = states.map(() => '?').join(',')
@@ -318,8 +331,14 @@ export class SharedFeishuRouting {
   }
 
   unresolvedTopics(): { rootId: string; at: string; threadId?: string }[] {
-    return this.outstanding(['classify', 'question', 'asked']).map(({ row }) =>
-      ({ rootId: row.rootId, at: new Date(row.at).toISOString(), ...(row.threadId && { threadId: row.threadId }) }))
+    if (!this.config.intentSince) return []
+    const allowed = new Set(this.config.projects.flatMap(project => project.allowedUsers))
+    // A question-send retry delay does not invalidate its history cursor or its place in the recovery queue.
+    const rows = this.db.prepare(`SELECT rootId, at, threadId, sender FROM feishu_resolution WHERE chatId=? AND at>=?
+      AND state IN ('classify','question','asked') ORDER BY at,rootId`).all(this.config.chatId, Date.parse(this.config.intentSince))
+    return rows.filter(row => allowed.has(String(row.sender))).map(row => ({
+      rootId: String(row.rootId), at: new Date(Number(row.at)).toISOString(), ...(row.threadId && { threadId: String(row.threadId) }),
+    }))
   }
 
   pending(repository: string, limit = 32): Trigger[] {
@@ -341,9 +360,13 @@ export class SharedFeishuRouting {
       WHERE m.chatId=? AND m.messageId=? AND t.repository=?`).get(chatId, messageId, repository)
   }
 
+  hasBoundTopic(chatId: string, threadId: string): boolean {
+    return chatId === this.config.chatId && !!this.db.prepare('SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=?').get(chatId, threadId)
+  }
+
   hasTopic(chatId: string, threadId: string): boolean {
-    return chatId === this.config.chatId && !!this.db.prepare(`SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=?
-      UNION ALL SELECT 1 FROM feishu_resolution WHERE chatId=? AND threadId=? AND state IN ('classify','question','asked')`).get(chatId, threadId, chatId, threadId)
+    return this.hasBoundTopic(chatId, threadId) || (chatId === this.config.chatId && !!this.db.prepare(
+      "SELECT 1 FROM feishu_resolution WHERE chatId=? AND threadId=? AND state IN ('classify','question','asked')").get(chatId, threadId))
   }
 
   deferredThread(chatId: string, messageId: string): string | undefined {

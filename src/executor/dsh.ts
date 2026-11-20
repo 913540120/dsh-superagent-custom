@@ -12,6 +12,7 @@ import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import { hasHeadHistoryClaim } from '../infra/text.ts'
 import type { Settings } from '../policy.ts'
+import { KV } from '../kv.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
@@ -42,9 +43,11 @@ const SLOT_WAIT_MS = 5000
 const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 /**
  * Internal error thrown when a ticket's workspace prepare command fails during launch.
- * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
+ * DshExecutor records the failure immediately so a person can inspect the preparation output before retrying.
  */
 class PrepareFailed extends Error {}
+/** An incomplete workspace contains files that a retry must preserve for inspection. */
+class IncompleteWorkspace extends PrepareFailed {}
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
   'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
 /**
@@ -66,7 +69,7 @@ export interface ExecutorHost {
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted'>
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
@@ -184,8 +187,13 @@ export class WorkerSlots {
   used(): number { return new Set([...this.running(), ...this.starting.keys()]).size }
   /** How many launches may run concurrently: the slots not held by a running worker or a wake reservation. */
   launches(): number {
-    const wakes = [...this.starting].flatMap(([ticketId, by]) => by !== 'launch' ? [ticketId] : [])
-    return this.max() - new Set([...this.running(), ...wakes]).size
+    const occupied = new Set(this.running())
+    for (const [ticketId, by] of this.starting) {
+      // An in-flight launch may already hold a global lease. Effects counts that launch itself.
+      if (by === 'launch') occupied.delete(ticketId)
+      else occupied.add(ticketId)
+    }
+    return this.max() - occupied.size
   }
   /**
    * Reserves a startup slot for `ticketId`; idempotent if `ticketId` already holds a starting slot.
@@ -213,6 +221,7 @@ export class DshExecutor implements Executor {
   private readonly disposers: (() => void)[] = []
   private readonly slots: WorkerSlots
   private readonly leases?: WorkerLeases
+  private readonly preparations = new Map<string, { assignment: string; cancel: AbortController }>()
   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
   private readonly transient = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
@@ -263,21 +272,48 @@ export class DshExecutor implements Executor {
    * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory it left is removed, a non-empty one kept.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
-  private async prepareDirectory(ticket: Ticket): Promise<void> {
+  private async prepareDirectory(ticket: Ticket, assignment: Assignment): Promise<void> {
     const directory = ticket.execution?.directory ?? ''
-    await mkdir(dirname(directory), { recursive: true })
-    const command = this.host.store.settings().executor.prepare.trim()
-    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
-    // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
-    const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
-      .catch(async (error: unknown) => {
-        // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
-        await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
-        throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
+    if (this.preparations.has(ticket.id)) throw new Later('Waiting for the previous preparation to stop')
+    const cancel = new AbortController()
+    const signal = AbortSignal.any([this.host.lifetime, cancel.signal, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+    this.preparations.set(ticket.id, { assignment: assignment.id, cancel })
+    try {
+      const path = await stat(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return undefined
       })
-    await mkdir(directory, { recursive: true })
-    await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
+      signal.throwIfAborted()
+      // Older successful workspaces have no marker. A pre-upgrade failed launch can be identified by its host report.
+      const marker = KV.executor.preparing(ticket.id), previous = ticket.assignments.at(-2)
+      const legacyFailure = !previous?.startedAt && previous?.report?.state === 'failed'
+        && /^(?:Error: )?The prepare command failed:/.test(previous.report.summary)
+      if (path && !path.isDirectory()) throw new IncompleteWorkspace(`The workspace path is not a directory: ${directory}`)
+      if (path && this.host.store.get(marker) !== directory && !legacyFailure) return
+      this.host.store.set(marker, directory)
+      if (path) {
+        // Only a leftover empty directory can be removed safely. Never adopt or overwrite a partial checkout.
+        await rmdir(directory).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return
+          if (error.code !== 'ENOTEMPTY' && error.code !== 'EEXIST') throw error
+          throw new IncompleteWorkspace(`Preparation did not finish for ${directory}. Its files have been preserved. Inspect and move the incomplete workspace aside before retrying.`)
+        })
+      }
+      await mkdir(dirname(directory), { recursive: true })
+      const command = this.host.store.settings().executor.prepare.trim()
+      const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+      signal.throwIfAborted()
+      if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+        .catch(async (error: unknown) => {
+          await rmdir(directory).catch(() => { /* Keep non-empty output for inspection. */ })
+          throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      signal.throwIfAborted()
+      await mkdir(directory, { recursive: true })
+      await verifyDirectory(directory, this.host.context.subprocess, signal)
+      signal.throwIfAborted()
+      this.host.store.delete(marker)
+    } finally { this.preparations.delete(ticket.id) }
   }
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
@@ -387,6 +423,8 @@ export class DshExecutor implements Executor {
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
+      const preparing = this.preparations.get(ticket.id)
+      if (preparing?.assignment === assignment.id) preparing.cancel.abort()
       this.leases?.cancelWaiting(ticket.id)
       this.settling.get(ticket.id)?.abort()
       if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
@@ -456,13 +494,13 @@ export class DshExecutor implements Executor {
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
-    this.failed(ticketId, String(error))
+    this.reportFailure(ticketId, String(error), error instanceof IncompleteWorkspace ? 'blocked' : 'failed')
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
-  private failed(ticketId: string, summary: string): void {
+  private reportFailure(ticketId: string, summary: string, state: 'blocked' | 'failed' = 'failed'): void {
     this.host.store.atomic(() => {
-      const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
-      this.relay(resultRelay(updated, 'failed', summary))
+      const updated = this.host.engine.report(ticketId, { state, summary })
+      this.relay(resultRelay(updated, state, summary))
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
@@ -476,11 +514,7 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
-      await this.prepareDirectory(ticket)
-      if (!current()) return
-    }
+    await this.prepareDirectory(ticket, assignment)
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
@@ -554,7 +588,7 @@ export class DshExecutor implements Executor {
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
-      void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+      void this.background(Promise.resolve().then(() => { this.reportFailure(ticket.id, String(error)) }))
     }))
   }
   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
@@ -622,7 +656,7 @@ export class DshExecutor implements Executor {
       }
       const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
       void this.background(sent.finally(() => { if (reserved) this.slots.free(ticketId); unpin?.(); this.resuming.delete(assignmentId) })
-        .catch(failure => { this.failed(ticketId, String(failure)) }))
+        .catch(failure => { this.reportFailure(ticketId, String(failure)) }))
     }
     this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
   }

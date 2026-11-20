@@ -137,6 +137,50 @@ const intentSince = '2026-01-01T12:00:00Z'
 const semantic = { ...manifest, intentSince }
 const ids = (r: SharedFeishuRouting, repository: string) => r.pending(repository).map(t => t.meta.messageId)
 
+it('uses the named project even when the requester mentions another repository for reference', () => {
+  const r = open(semantic)
+  r.route(message('docs', '项目：agentarts-sdk-python，请在文档中提一下如何与 tftagent 配合。'))
+  r.route(message('two', '项目：tftagent，项目：agentarts-sdk-python，请分别检查接口。'))
+  r.route(message('missing', '项目：agentarts-sdk-pythn，请参考 tftagent 的接口。'))
+  r.route(message('denied', '项目：agentarts-sdk-python，请参考 tftagent 的接口。', { sender_id: 'ou_tft' }))
+  expect(ids(r, sdk)).toEqual(['om_docs'])
+  expect(ids(r, tft)).toEqual([])
+  expect(r.pendingQuestions().map(item => item.rootId).sort()).toEqual(['om_missing', 'om_two'])
+})
+
+it('does not assign a task to the only named repository when the requester excludes it', () => {
+  const r = open(semantic)
+  r.route(message('definition', '不要改 tftagent，请查 AgentArtsRuntimeApp 的定义。'))
+  r.route(message('reference', '参考 tftagent 的帮助页，请检查这个运行时的文档。'))
+  r.route(message('not_selected', '不要改项目：tftagent，请查 AgentArtsRuntimeApp 的定义。'))
+  r.route(message('readonly', 'tftagent 请检查 README，不要改文件。'))
+  expect(ids(r, tft)).toEqual(['om_readonly'])
+  const available = [...ids(r, sdk), ...r.pendingIntents().map(item => item.rootId), ...r.pendingQuestions().map(item => item.rootId)]
+  expect(available.sort()).toEqual(['om_definition', 'om_not_selected', 'om_reference'])
+})
+
+it('delivers a new repository-name answer to a later worker question in an already confirmed topic', () => {
+  const r = open(semantic)
+  const root = message('readme', '请更新 README 里的集成说明。', { root_id: 'om_readme', thread_id: 'omt_readme' })
+  r.route(root)
+  r.resolveIntent('om_readme', null)
+  r.ackQuestion('om_readme', 'om_choose_project', 'omt_readme')
+  const choice = message('choose_sdk', 'agentarts-sdk-python', { parent_id: 'om_choose_project', thread_id: 'omt_readme', mentions: [] })
+  r.route(choice)
+  expect(ids(r, sdk)).toEqual(['om_readme'])
+  r.ack(sdk, root.id)
+
+  // The worker subsequently asks which repository the documentation should use as its example.
+  const answer = message('example_repo', 'tftagent', { parent_id: 'om_worker_question', root_id: 'om_readme', thread_id: 'omt_readme', mentions: [] })
+  r.route(answer)
+  r.route(choice)
+  r.route(answer)
+  r.route(message('repeat_choice', 'tftagent', { parent_id: 'om_choose_project', thread_id: 'omt_readme', mentions: [] }))
+  r.route(message('thread_answer', 'tftagent', { thread_id: 'omt_readme', mentions: [] }))
+  expect(ids(r, sdk)).toEqual(['om_example_repo', 'om_thread_answer'])
+  expect(ids(r, tft)).toEqual([])
+})
+
 it('keeps explicit roots authoritative, rejects a pre-activation replay and resolves a classified root once', () => {
   const primary = open(semantic), satellite = open(semantic)
   primary.route(message('old', '核对棋盘', { create_time: '2026-01-01T04:00:00Z' }))

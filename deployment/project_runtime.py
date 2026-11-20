@@ -30,6 +30,14 @@ def session_ids(state):
     with closing(sqlite3.connect((state / "orchestrator.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         master = db.execute("SELECT value FROM kv WHERE key='master-id'").fetchone()
+        # prepare_state writes only configuration. The first runtime creates the business tables.
+        if master is None and not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name <> 'kv' AND name NOT GLOB 'sqlite_*' LIMIT 1"
+        ).fetchone():
+            activity = db.execute("""SELECT 1 FROM kv WHERE key <> 'schema'
+                AND key NOT GLOB 'settings-*' AND key NOT GLOB 'prompt-*' LIMIT 1""").fetchone()
+            if not activity:
+                return set()
         sessions = {"worker-" + ticket for (ticket,) in db.execute("SELECT id FROM ticket")}
         if master:
             sessions.add(json.loads(master[0]))

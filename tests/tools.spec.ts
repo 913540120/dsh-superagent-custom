@@ -82,6 +82,22 @@ async function followUp(root: ReturnType<typeof feishu>, id: string) {
   return trigger
 }
 
+it('keeps a file quotation and an independent no-change finding in a verified read-only report', async () => {
+  const { ticket, sessionId, trigger } = await h.acceptedTicket(feishu('1', '@bot Check the README heading and dependency changes.'))
+  const cwd = ticket.execution!.directory, git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# HEAD has changed\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Document HEAD comparisons')
+  const finding = 'README 第一行：\n> # HEAD has changed\nDependency review result:\nNo changes'
+  const report = { state: 'ready', summary: finding, reply_to_trigger_id: trigger.id, git_evidence: { file: 'README.md' } }
+  await expect(h.runTool(sessionId, 'orchestrator_report', { ...report, summary: finding + '\nHEAD has advanced.' })).rejects.toThrow()
+  await h.runTool(sessionId, 'orchestrator_report', report)
+  const saved = h.runtime.store.tickets.get(ticket.id)!
+  expect(saved.ended?.outcome).toBe('completed')
+  expect(saved.assignments[0]!.report!.summary).toContain(finding)
+  expect(saved.assignments[0]!.report!.gitEvidence?.comparison).toEqual({ status: 'unavailable' })
+}, 30_000)
+
 it('compares verified HEADs across assignments and prevents hand-written history in Q4-93 summaries', async () => {
   const root = feishu('1', '@bot Please read the SDK README.')
   root.ticketTopicRoot = root.id

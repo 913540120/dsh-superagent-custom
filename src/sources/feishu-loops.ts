@@ -85,6 +85,7 @@ export async function advanceSharedIntents(ctx: SourceContext, routing: SharedFe
   if (errors.length) throw new Error(errors.join('\n'))
 }
 const choicePrefix = '这项任务要交给哪个项目？请在本话题回复一个仓库名。'
+const CHOICE_TOPICS_PER_ROUND = 8
 function choicePrompt(repositories: string[]) {
   const full = choicePrefix + '可选项目有 ' + repositories.join('、') + '。'
   return wordCount(full) <= IM_WORDS ? full : choicePrefix
@@ -350,9 +351,15 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
   const errors: string[] = []
   if (shared && routing.config.intentSince) {
     const choiceKey = KV.feishu.choices(chatId), cursors = ctx.state.get(choiceKey) ?? {}
-    const checkpoints: Record<string, string> = {}
-    for (const choice of routing.unresolvedTopics()) {
+    const queueKey = KV.feishu.choiceQueue(chatId), waiting = ctx.state.get(queueKey) ?? []
+    const choices = new Map(routing.unresolvedTopics().map(choice => [choice.rootId, choice]))
+    const queue = [...new Set([...waiting.filter(root => choices.has(root)), ...choices.keys()])]
+    const checkpoints = Object.fromEntries(Object.entries(cursors).filter(([root]) => choices.has(root)))
+    // Reserve this batch before I/O. A failed read or process restart leaves the next roots at the front.
+    if (queue.length > CHOICE_TOPICS_PER_ROUND || waiting.length) ctx.state.set(queueKey, queue.slice(CHOICE_TOPICS_PER_ROUND))
+    for (const root of queue.slice(0, CHOICE_TOPICS_PER_ROUND)) {
       if (signal.aborted) throw signal.reason
+      const choice = choices.get(root)!
       const from = cursors[choice.rootId] ?? choice.at
       checkpoints[choice.rootId] = from
       try {
@@ -381,7 +388,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
     if (!followed.has(id) && Date.parse(until) - Date.parse(seen) >= POLL_HORIZON_MS) delete topics[id]
   }
   ctx.state.set(topicsKey, topics)
-  for (const id of Object.keys(topics)) if (!scanned.has(id) && (!shared || routing.hasTopic(chatId, id))) await scan('thread', id)
+  for (const id of Object.keys(topics)) if (!scanned.has(id) && (!shared || routing.hasBoundTopic(chatId, id))) await scan('thread', id)
   ctx.state.set(topicsKey, topics)
   return errors
 }

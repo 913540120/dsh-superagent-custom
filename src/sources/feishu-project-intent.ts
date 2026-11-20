@@ -36,16 +36,20 @@ function containsSignal(text: string, signal: string): boolean {
   const term = normalize(signal.trim())
   if (!term || !distinctive(term)) return false
   const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp((/^[a-z0-9_]/.test(term) ? '(?<![a-z0-9_])' : '') + escaped
-    + (/[a-z0-9_]$/.test(term) ? '(?![a-z0-9_])' : ''), 'u').test(text)
+  const match = new RegExp((/^[a-z0-9_]/.test(term) ? '(?<![a-z0-9_])' : '') + escaped
+    + (/[a-z0-9_]$/.test(term) ? '(?![a-z0-9_])' : ''), 'u').exec(text)
+  return !!match && !contextualProjectMention(text, match.index, term.length)
 }
 
-function excludedEvidence(text: string, quote: string): boolean {
-  const at = text.indexOf(quote)
+/** Check the context of this specific project reference, independently of other instructions in the request. */
+export function contextualProjectMention(text: string, at: number, length: number): boolean {
   const before = text.slice(0, at).split(/[，。；,;.\n]/u).at(-1) ?? ''
+  return /(?:不是|并非|不用考虑|(?:不要|不用|无需)(?:处理|修改|改|动)|不涉及|排除|别(?:选|管|改|动)|撇开|而非|参[考照]|借鉴|提及|提到|\b(?:not|don['’]t|except|unrelated to|instead of|rather than|reference|refer to|compare with)\b)[^，。；,;.]{0,25}$/iu.test(before)
+    || /^[\s」”"']*(?:无关|不相关|仅供参考|仅作为参考|只是(?:示例|参考)|作为(?:参考|示例)|为例)/u.test(text.slice(at + length))
+}
+function excludedEvidence(text: string, quote: string): boolean {
   return /(?:不是|并非|无关|不相关|不涉及|不必考虑|不用考虑|不要处理|排除|别选|别管|撇开|而非|\b(?:not|except|unrelated|exclude|rather than|instead of)\b)/iu.test(quote)
-    || /(?:不是|并非|不用考虑|不要处理|不涉及|排除|别选|别管|撇开|而非|\bnot\b|except|unrelated to|instead of|rather than)[^，。；,;.]{0,25}$/iu.test(before)
-    || /^[\s」”"']*(?:无关|不相关)/u.test(text.slice(at + quote.length))
+    || contextualProjectMention(text, text.indexOf(quote), quote.length)
 }
 
 const ballot = z.object({

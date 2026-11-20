@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
@@ -6,6 +6,7 @@ import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
+import * as projects from '../src/app/project-controller.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
@@ -47,6 +48,28 @@ it('refuses a project mismatch before any forwarded mutation can run', async () 
   expect((await call('POST', 'executor/pause', { paused: true }, { 'x-orchestrator-expected-repository': 'owner/wanted' })).status).toBe(409)
   expect((await call('GET', 'state', undefined, { 'x-orchestrator-project': 'localhost:3000' })).status).toBe(400)
   expect((await call('GET', 'projects', undefined, { 'x-orchestrator-project': '2' })).status).toBe(400)
+})
+
+it('uses the selected project lookup and preserves identity and readiness checks', async () => {
+  const project = { repositoryId: '22', repository: 'owner/correct', chatName: 'chat', chatId: 'oc_chat', runtime: {
+    status: 'online' as const, port: 3082, primary: true, paused: false,
+  } }
+  const selected = vi.spyOn(projects, 'controllerProject').mockResolvedValue(project)
+  const catalog = vi.spyOn(projects, 'controllerRequest')
+  try {
+    const call = serve({ configured: () => true, deployment: { repository: project.repository }, models: () => ({}) })
+    const get = () => call('GET', 'models', undefined, { 'x-orchestrator-project': '22' })
+    expect((await get()).status).toBe(200)
+    selected.mockResolvedValueOnce({ ...project, repositoryId: '33' })
+    expect((await get()).status).toBe(409)
+    selected.mockResolvedValueOnce({ ...project, runtime: { ...project.runtime, status: 'offline', port: null } })
+    expect((await get()).status).toBe(503)
+    expect(selected.mock.calls).toEqual([['22'], ['22'], ['22']])
+    expect(catalog).not.toHaveBeenCalled()
+  } finally {
+    selected.mockRestore()
+    catalog.mockRestore()
+  }
 })
 
 it('answers each kind of failure with its own status', async () => {

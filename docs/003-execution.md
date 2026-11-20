@@ -50,7 +50,9 @@ Worker subagents, including nested ones, use DeepSeek Harness's `standard` prese
 
 Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
 
-A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+A failed command fails the Ticket and records its output. On retry, preparation can start again in a clean path. If a failed or interrupted preparation left files, the Ticket reports `blocked` and preserves them for inspection. Move the incomplete workspace aside and reconcile any partial Git worktree registration before retrying. Previously prepared workspaces remain available. Stopping a Ticket cancels its running prepare command and releases its worker slot after the command exits.
+
+A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
 
 ### Concurrency
 
