@@ -53,6 +53,7 @@ export function feishuResource(resource: string) {
   }
   return { triggerId: match[1]!, section: match[2]!, cursor: match[3] ? decodeURIComponent(match[3]) : undefined }
 }
+/** Signals that the native message was deleted so pending topic recovery can stop retrying it. */
 export class DeletedFeishuSource extends Error {}
 /** Reads native message relationships from Feishu; shortcut-rendered messages may omit their root or parent. */
 export async function sourceOf(commands: Commands, ref: FeishuRef) {
