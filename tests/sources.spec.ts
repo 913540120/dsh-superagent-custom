@@ -22,6 +22,8 @@ import { sourceContextOf, type SourceContextDeps } from '../src/app/source-conte
 import { SetupError, type SetupProblem } from '../src/setup.ts'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { openProjectRegistry } from './fixtures/project-registry.ts'
 import { join } from 'node:path'
 
 const MEMBER = 'ou_alice'
@@ -209,12 +211,60 @@ it('dispatches central history through the satellite inbox and restricts admissi
     await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1))
     expect(receive.mock.calls[0]).toEqual([own])
     expect(route.pending('acme/widgets')).toEqual([])
+    const receipts = new DatabaseSync(join(dir, 'route.sqlite'), { readOnly: true })
+    try {
+      expect(receipts.prepare("SELECT rejection,payload FROM feishu_message WHERE messageId='om_removed'").get())
+        .toMatchObject({ rejection: 'project_allowlist', payload: null })
+    } finally { receipts.close() }
     expect(route.pending('acme/other')).toEqual([other])
     expect(reads).toHaveBeenCalledTimes(1)
   } finally {
     stop.abort()
     await worker
     route.close()
+    h.store.close()
+    rmSync(dir, { recursive: true, force: true })
+    vi.unstubAllEnvs()
+  }
+})
+it('starts shared delivery after onboarding an already-running satellite and only recovers newly authorized dedicated history', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'late-registration-'))
+  const chat = 'oc_shared', own = 'acme/widgets', since = '2026-01-02T00:00:00Z', stop = new AbortController()
+  const path = join(dir, 'registry.sqlite'), registry = openProjectRegistry(path)
+  const routing = new SharedFeishuRouting(join(dir, 'messages.sqlite'), {
+    chatId: chat, since, projects: [{ repository: 'acme/other', allowedUsers: [MEMBER] }],
+  }, path)
+  const receive = vi.fn(async (_trigger: Trigger) => 'stored' as const)
+  const context = { ...h, receive }
+  let worker: Promise<void> | undefined
+  try {
+    vi.stubEnv('DSH_SUPERAGENT_FEISHU_INGRESS', 'off')
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    worker = runFeishu(context, stop.signal, routing)
+    await vi.waitFor(() => expect(h.health.feishu?.code).toBe('feishuIngressOff'))
+    registry.prepare('INSERT INTO projectRouting VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(own, chat, '组件开发', '["组件开发"]', JSON.stringify([MEMBER]), null, since, JSON.stringify({ [MEMBER]: since }), null, 'a')
+    const trigger = feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: 'om_hot', content: '项目：widgets 帮我查代码',
+      sender_type: 'user', sender_id: MEMBER, create_time: since, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    routing.route(trigger)
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1), { timeout: 3500 })
+    expect(receive.mock.calls[0]![0].ticketTopicRoot).toBe(trigger.id)
+    expect(routing.pending(own)).toEqual([])
+    registry.prepare('UPDATE projectRouting SET dedicatedChatId=?, dedicatedSince=?, revision=?').run('oc_new', since, 'b')
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const reads = vi.spyOn(h.commands, 'lark').mockResolvedValue({ has_more: false, items: [-1, 1].map(seconds => ({
+      message_id: seconds > 0 ? 'om_recent' : 'om_stale', chat_id: 'oc_new', create_time: String(Date.parse(since) + seconds * 1000),
+      sender: { id: MEMBER, sender_type: 'user' }, body: { content: '{"text":"请检查当前仓库"}' }, mentions: [{ id: 'ou_bot' }],
+    })) })
+    await backfillChat(context, 'oc_team', false, since, since, stop.signal, undefined, routing)
+    expect(reads).not.toHaveBeenCalled()
+    await backfillChat(context, 'oc_new', false, since, since, stop.signal, undefined, routing)
+    expect(receive.mock.calls.map(([trigger]) => trigger.meta.messageId)).toEqual(['om_hot', 'om_recent'])
+  } finally {
+    stop.abort()
+    await worker
+    routing.close()
+    registry.close()
     h.store.close()
     rmSync(dir, { recursive: true, force: true })
     vi.unstubAllEnvs()

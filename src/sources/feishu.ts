@@ -6,6 +6,7 @@ import { RoleModelSchema } from '../policy.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
 import { feishuThreadContext } from './feishu-read.ts'
 import { projectChatAllowed } from './feishu-project.ts'
+import { dedicatedConfig } from './feishu-project-registry.ts'
 import { SharedFeishuRouting } from './feishu-routing.ts'
 import { createProjectIntentAdvisor } from './feishu-project-intent.ts'
 import { refreshChatNames, runFeishu } from './feishu-loops.ts'
@@ -136,17 +137,18 @@ export const name = 'dsh-superagent-feishu'
 export const inject = ['orchestrator', 'llm', 'agentDefaultModel']
 /** Binds shared-group channel, admission and context checks to this project's durable topic ownership. */
 export function routedFeishuKind(routing: SharedFeishuRouting, repository: () => string): SourceKind<FeishuConfig> {
-  const shared = (chatId: unknown) => chatId === routing.config.chatId
+  const effective = (config: FeishuConfig) => dedicatedConfig(config, routing.dedicated(repository()))
+  const shared = (chatId: unknown) => chatId === routing.group.chatId
   const owns = (meta: Record<string, unknown>) => meta.direct !== true && typeof meta.messageId === 'string'
-    && routing.owns(repository(), routing.config.chatId, meta.messageId)
+    && routing.owns(repository(), routing.group.chatId, meta.messageId)
   return { ...feishuKind,
     scope: (input, config) => shared(input.meta.chatId)
-      ? (owns(input.meta) ? { listened: true, observed: false, row: routing.config.chatId } : { listened: false, reason: 'chat_not_allowed' })
-      : feishuKind.scope!(input, config),
+      ? (owns(input.meta) ? { listened: true, observed: false, row: routing.group.chatId } : { listened: false, reason: 'chat_not_allowed' })
+      : feishuKind.scope!(input, effective(config)),
     channel: { ...feishuKind.channel!,
-      allowed: (address, config) => shared(address.chatId) ? address.direct !== 'true' && owns(address) : feishuKind.channel!.allowed!(address, config) },
+      allowed: (address, config) => shared(address.chatId) ? address.direct !== 'true' && owns(address) : feishuKind.channel!.allowed!(address, effective(config)) },
     threadContext: { ...feishuThreadContext,
-      available: (trigger, config) => shared(trigger.meta.chatId) ? !!config && owns(trigger.meta) : feishuThreadContext.available!(trigger, config) },
+      available: (trigger, config) => shared(trigger.meta.chatId) ? !!config && owns(trigger.meta) : feishuThreadContext.available!(trigger, config && effective(config)) },
   }
 }
 export function apply(ctx: Context): void {
@@ -159,7 +161,7 @@ export function apply(ctx: Context): void {
     try { unregister = runtime.sources.register(kind) } catch (error) { routing?.close(); throw error }
     source = sourceContext(runtime, kind)
     const controller = new AbortController()
-    const advisor = routing?.config.intentSince && process.env.DSH_SUPERAGENT_FEISHU_INGRESS !== 'off'
+    const advisor = routing?.group.intentSince && process.env.DSH_SUPERAGENT_FEISHU_INGRESS !== 'off'
       ? createProjectIntentAdvisor(ctx.llm, () => source!.evaluationModel()
         ?? RoleModelSchema.parse(ctx.get('agentDefaultModel', true).currentSelection()))
       : undefined

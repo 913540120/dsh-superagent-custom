@@ -30,7 +30,7 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
-import { controllerProject, controllerRequest, ProjectControllerError, projectManagementEnabled } from './project-controller.ts'
+import { controllerProject, controllerRequest, ProjectControllerError, projectManagementEnabled, projectReceipts } from './project-controller.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -161,7 +161,9 @@ function routes(runtime: HttpHost, ctx: Context): Routes {
   return {
     'GET projects': () => controllerRequest('GET projects'),
     'GET projects/chats': () => controllerRequest('GET projects/chats'),
+    'GET projects/:id/receipts': ({ params }) => projectReceipts(params.id),
     'POST projects/register': async ({ body }) => controllerRequest('POST projects/register', await body(2048)),
+    'POST projects/configure': async ({ body }) => controllerRequest('POST projects/configure', await body(64 * 1024)),
     'POST projects/switch': async ({ body }) => controllerRequest('POST projects/switch', await body(2048)),
     'POST projects/enable': async ({ body }) => controllerRequest('POST projects/enable', await body(2048)),
     'GET sessions/:id/history': async ({ params, query }) => {

@@ -87,6 +87,7 @@ type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
   projects?: ApiResponse<'GET projects'>
   chats?: ApiResponse<'GET projects/chats'>['chats']
+  projectReceipts?: Record<string, ApiResponse<'GET projects/:id/receipts'>['receipts']>
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
@@ -296,12 +297,37 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET projects': { answer: () => server.projects ?? refuse(404, 'Unavailable') },
   'GET projects/chats': { answer: () => ({ chats: server.chats ?? [] }) },
+  'GET projects/:id/receipts': { answer: ({ params }) => ({ receipts: server.projectReceipts?.[params.id] ?? [] }) },
   'POST projects/register': { body: true, answer: ({ body }) => {
     const chat = server.chats?.find(item => item.chatId === body.chatId)
     if (!chat || !server.projects) return refuse(400, 'Chat not found')
     const project = { ...chat, repository: body.repository, repositoryId: String(server.projects.projects.length + 1),
       ...server.projects.mode === 'parallel' ? { runtime: { status: 'offline' as const, primary: false, port: null, paused: null } } : {} }
     server.projects.projects.push(project)
+    return { project }
+  } },
+  'POST projects/configure': { body: true, answer: ({ body }) => {
+    const list = server.projects
+    if (!list) return refuse(404, 'Unavailable')
+    const existing = list.projects.find(row => row.repository === body.repository)
+    if (body.revision !== (existing?.routingRevision ?? null)) return refuse(409, 'Configuration changed')
+    const chat = server.chats?.find(row => row.chatId === body.chatId)
+    if (body.chatId && !chat) return refuse(400, 'Chat not found')
+    const availableUsers = existing?.availableUsers ?? list.sharedFeishu?.allowedUsers ?? []
+    const project = {
+      repository: body.repository, repositoryId: existing?.repositoryId ?? String(list.projects.length + 1),
+      chatId: chat?.chatId ?? null, chatName: chat?.chatName ?? null,
+      routingRevision: `${body.revision ?? 'new'}-saved`, availableUsers,
+      runtime: existing?.runtime ?? { status: 'offline' as const, primary: false, port: null, paused: null },
+      shared: body.shared ? { ...body.shared,
+        effectiveUsers: body.shared.allowedUsers.filter(id => availableUsers.some(user => user.id === id)),
+        status: existing?.runtime?.status === 'online' ? 'active' as const : 'pending' as const } : null,
+    }
+    list.projects = [...list.projects.filter(row => row !== existing), project]
+    if (list.sharedFeishu) {
+      list.sharedFeishu.repositories = list.sharedFeishu.repositories.filter(repository => repository !== project.repository)
+      if (project.shared) list.sharedFeishu.repositories.push(project.repository)
+    }
     return { project }
   } },
   'POST projects/switch': { body: true, answer: ({ body }) => {

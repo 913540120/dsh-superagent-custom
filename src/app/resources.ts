@@ -68,7 +68,7 @@ export interface ResourceHost {
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
-  sharedFeishuAllowed(trigger: Trigger): boolean
+  managedFeishuAllowed(trigger: Trigger): boolean
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
 }
 export interface MainResourceHost extends ResourceHost {
@@ -100,7 +100,7 @@ const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => 
   if (!found) throw new UserError('unknownTrigger')
   if (found.source === 'feishu') {
     const binding = host.store.settings().sources.feishu
-    const allowed = found.meta.sharedFeishuRoot ? host.sharedFeishuAllowed(found)
+    const allowed = found.meta.sharedFeishuRoot || process.env.DSH_SUPERAGENT_MANAGED_PROJECTS === '1' ? host.managedFeishuAllowed(found)
       : projectChatAllowed(binding?.enabled ? binding.config : undefined, found.meta.chatId, found.meta.direct)
     if (!allowed) {
       throw new UserError('unknownTrigger')

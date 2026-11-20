@@ -72,6 +72,23 @@ it('uses the selected project lookup and preserves identity and readiness checks
   }
 })
 
+it('rejects malformed global onboarding before forwarding to the deployment controller', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+  try {
+    const call = serve({})
+    const route = 'projects/configure'
+    const draft = { repository: 'owner/project', chatId: null, revision: null,
+      shared: { chatId: 'oc_group', description: 'Example client', signals: ['example'], allowedUsers: ['ou_user'] } }
+    for (const invalid of [{ ...draft, shared: null }, { ...draft, repository: '../project' }, { ...draft, chatId: 'oc_group' },
+      { ...draft, shared: { ...draft.shared, allowedUsers: [] } }, { ...draft, socketPath: '/tmp/socket' }]) {
+      expect((await call('POST', route, invalid)).status).toBe(400)
+    }
+    expect((await call('POST', route, draft, { origin: 'https://other.example' })).status).toBe(403)
+    expect((await call('POST', route, draft, { 'x-orchestrator-project': '2' })).status).toBe(400)
+    expect((await call('GET', 'projects/invalid/receipts')).status).toBe(400)
+  } finally { vi.unstubAllEnvs() }
+})
+
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const call = serve({

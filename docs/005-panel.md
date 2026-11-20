@@ -12,11 +12,12 @@ Opening the panel answers three questions, in this order:
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Managed deployments also expose **Projects**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
 | Overview | Tickets needing action, system problems, activity counts for the last 24 hours, and Executor load. Each block links to its detailed page |
+| Projects | Registered repositories, online and processing status, Feishu chat intake, effective senders and recent shared-chat deliveries |
 | Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
@@ -30,6 +31,15 @@ A dropped message links to its Ticket, or to its Thread when it has no Ticket. T
 A human follow-up still owned by an Executor is marked **Delivered to Ticket**, without an Eval. The Thread also shows hand-back reasons and context-only Subscriptions. **Evaluate again** can send that follow-up to Eval, or retry a Trigger with no effective judgement: one filtered by its Source, an unavailable Eval, or a delivered message with neither a non-stop Decision nor an Executor acknowledgement.
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
+
+## Connecting a repository to an existing shared Feishu chat
+
+In **Projects**, select **Register project** for a new repository or **Configure Feishu intake** on an existing one. The agent's GitHub account needs write access. For shared intake, the bot must have joined the shared chat shown in the form.
+
+1. Choose **Shared chat only**, **Dedicated chat only**, or **Shared and dedicated chats**. A shared-only project can be saved immediately without selecting a dedicated chat. An existing dedicated chat remains reserved for its original repository even if dedicated intake is turned off.
+2. For shared intake, describe what the repository handles, enter distinctive routing keywords (one per line), and select who can assign work. Existing projects offer people authorized by their own Feishu policy. New projects offer the authorization list of the project template.
+3. Select **Save project**. If the project is offline, select **Start project**. If processing is paused, open **Manage processing** and resume. The project row shows shared intake status and lists the senders whose permissions are effective.
+4. In the shared chat, mention the bot with a task. **Recent shared chat deliveries** on the project row shows the receipt, the linked Ticket when available, or a permission rejection. Continue the work by replying in the original Feishu topic.
 
 ## Settings groups
 

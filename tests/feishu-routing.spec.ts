@@ -1,6 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { openProjectRegistry } from './fixtures/project-registry.ts'
+import { routedFeishuKind } from '../src/sources/feishu.ts'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { SharedFeishuRouting } from '../src/sources/feishu-routing.ts'
 import { feishuTrigger } from '../src/sources/feishu-trigger.ts'
@@ -109,6 +112,68 @@ it('honours project removal without deleting history or delivering its inbox to 
   expect(reconfigured.pending(tft)).toEqual([])
   expect(reconfigured.pending(sdk)).toEqual([])
   expect(open().owns(tft, chatId, 'om_a')).toBe(true)
+})
+
+it('applies a panel registration to live runtimes, fences old messages and preserves previous topic ownership', () => {
+  const path = join(dir, 'registry.sqlite')
+  const baseline = { ...manifest, intentSince: manifest.since }
+  const ingress = new SharedFeishuRouting(db, baseline, path), satellite = new SharedFeishuRouting(db, baseline, path)
+  handles.push(ingress, satellite)
+  const third = 'owner/superagent-playground', since = '2026-01-01T12:00:00Z'
+  const kind = routedFeishuKind(satellite, () => third)
+  const local = kind.schema.parse({ chats: [{ chatId: 'oc_before', listen: 'mentions' }], otherChats: 'none', directMessages: false })
+  const allowedChat = (chatId: string) => kind.scope!({ meta: { chatId, direct: false } }, local).listened
+  expect(satellite.config.projects).toHaveLength(2)
+  const registry = openProjectRegistry(path)
+  try {
+    ingress.route(message('old', '项目：tftagent 原任务', { thread_id: 'omt_old', root_id: 'om_old' }))
+    expect(satellite.config.projects).toHaveLength(2)
+    const put = registry.prepare('INSERT INTO projectRouting VALUES (?,?,?,?,?,?,?,?,?,?)')
+    registry.exec('BEGIN IMMEDIATE')
+    put.run(third, chatId, '演示工单自动化', '["演示工单"]', '["ou_both"]', null, since, JSON.stringify({ ou_both: since }), null, 'version1')
+    expect(ingress.config.projects).toHaveLength(2)
+    registry.exec('COMMIT')
+    const receipts = new DatabaseSync(db, { readOnly: true })
+    try {
+      const revisions = () => receipts.prepare('SELECT role,revision FROM feishu_config_applied ORDER BY role').all()
+      expect(revisions()).toEqual([])
+      ingress.confirmLoaded(tft, true)
+      expect(revisions()).toEqual([{ role: 'ingress', revision: 'version1' }])
+      satellite.confirmLoaded(third, false)
+      expect(revisions()).toEqual([{ role: 'ingress', revision: 'version1' }, { role: 'target', revision: 'version1' }])
+      const version = receipts.prepare('PRAGMA data_version')
+      const before = version.get()
+      satellite.confirmLoaded(third, false)
+      expect(version.get()).toEqual(before)
+      registry.exec("UPDATE projectRouting SET revision='version2'")
+      ingress.confirmLoaded(tft, true)
+      expect(revisions()).toEqual([{ role: 'ingress', revision: 'version2' }, { role: 'target', revision: 'version1' }])
+    } finally { receipts.close() }
+    expect(allowedChat('oc_before')).toBe(false)
+    const early = message('early', '项目：superagent-playground', { create_time: '2026-01-01T01:00:00Z' })
+    ingress.route(early)
+    ingress.route(message('new', '项目：superagent-playground 帮我读 README'))
+    ingress.route(message('reply', '也叫 superagent-playground', { thread_id: 'omt_old', mentions: [] }))
+    expect(ids(satellite, third)).toEqual(['om_new'])
+    expect(ids(satellite, tft)).toEqual(['om_old', 'om_reply'])
+    ingress.route(message('semantic', '请检查演示工单的说明'))
+    const [task] = ingress.pendingIntents()
+    expect(task?.projects.find(p => p.repository === third)?.intent?.signals).toEqual(['演示工单'])
+    ingress.resolveIntent('om_semantic', third)
+    expect(ids(satellite, third)).toEqual(['om_new', 'om_semantic'])
+    registry.prepare('UPDATE projectRouting SET dedicatedChatId=?').run('oc_after')
+    expect(allowedChat('oc_after')).toBe(true)
+    expect(allowedChat('oc_before')).toBe(false)
+    registry.exec('UPDATE projectRouting SET sharedChatId=NULL')
+    expect(satellite.owns(third, chatId, 'om_new')).toBe(false)
+    registry.prepare('UPDATE projectRouting SET sharedChatId=?').run(chatId)
+    expect(satellite.owns(third, chatId, 'om_new')).toBe(true)
+    registry.exec("UPDATE projectRouting SET signals='invalid'")
+    expect(() => satellite.pending(third)).toThrow()
+    registry.exec("UPDATE projectRouting SET signals='[\"演示工单\"]'")
+    expect(ids(satellite, third)).toEqual(['om_new', 'om_semantic'])
+    expect(ids(satellite, sdk)).toEqual([])
+  } finally { registry.close() }
 })
 
 it('waits for the real topic root when a thread-only mention names a different project', () => {

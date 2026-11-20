@@ -374,6 +374,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-project.ts` | Restricts managed project messages to the project's registered Feishu chat |
+| `src/sources/feishu-project-registry.ts` | Reads live project and sender bindings from the panel registry over the deployment's original shared chat configuration |
 | `src/sources/feishu-routing.ts` | Binds shared-chat topics to a repository and durably delivers their messages to that project's intake |
 | `src/sources/feishu-project-intent.ts` | Selects from the requester's eligible project profiles or requests clarification for an unbound Feishu topic |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
@@ -383,6 +384,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/projects.tsx` | Registers projects, shows the state of each runtime, and selects the project viewed in this browser tab |
+| `src/client/project-receipts.tsx` | Loads recent shared-chat deliveries on demand and opens a linked ticket in its owning project |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |

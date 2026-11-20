@@ -1,23 +1,13 @@
 /** Durable routing of one shared Feishu chat across managed project runtimes. */
 import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
-import { dirname, isAbsolute } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { z } from 'zod'
 import { key, type Trigger } from '../core/index.ts'
+import { allowedAt, FeishuProjectRegistry, Manifest, type ProjectEntry, type SharedFeishuConfig } from './feishu-project-registry.ts'
 import { contextualProjectMention } from './feishu-project-intent.ts'
 import { feishuThreadId, feishuTriggerId } from './feishu-trigger.ts'
 
-const Project = z.object({
-  repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
-  allowedUsers: z.array(z.string().regex(/^ou_[A-Za-z0-9]+$/)),
-  intent: z.object({ description: z.string().trim().min(1).max(800),
-    signals: z.array(z.string().trim().min(2).max(100)).min(1).max(32) }).strict().optional(),
-}).strict()
-const Manifest = z.object({
-  chatId: z.string().regex(/^oc_[A-Za-z0-9]+$/), chatName: z.string().optional(),
-  since: z.iso.datetime({ offset: true }), intentSince: z.iso.datetime({ offset: true }).optional(), projects: z.array(Project).min(1),
-}).strict().refine(m => new Set(m.projects.map(p => p.repository.toLowerCase())).size === m.projects.length, 'Duplicate project')
-export type SharedFeishuConfig = z.infer<typeof Manifest>
+export type { SharedFeishuConfig } from './feishu-project-registry.ts'
 
 // A project token may be surrounded by Chinese text or punctuation. Keep ASCII repository characters and slashes together
 // so a suffix of a longer name, or an unregistered owner's repo of the same name, cannot become a selector.
@@ -48,25 +38,33 @@ function explicitProject(text: string, projects: SharedFeishuConfig['projects'])
 }
 const id = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 ? value : undefined
 
-type ProjectEntry = SharedFeishuConfig['projects'][number]
 interface Resolution { rootId: string; sender: string; at: number; state: string; payload: string | null; threadId: string | null; questionId: string | null; method: string | null }
 const choiceName = (text: string) =>
   /^(?:项目\s*[:：]\s*|选择\s*)?([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)[。！!]?$/i.exec(text.trim())?.[1]?.toLowerCase()
 
 /** Persists immutable topic ownership and a per-project, at-least-once inbox shared by live and history ingestion. */
 export class SharedFeishuRouting {
-  readonly config: SharedFeishuConfig
+  readonly group: Pick<SharedFeishuConfig, 'chatId' | 'since' | 'intentSince'>
+  private readonly registry: FeishuProjectRegistry
   private readonly db: DatabaseSync
+  private acknowledged?: ReadonlyMap<string, string>
+
+  get config() { return this.registry.read().config }
+  dedicated(repository: string) { return this.registry.read().dedicated.get(repository.toLowerCase()) }
 
   static open(): SharedFeishuRouting | undefined {
     const file = process.env.DSH_SUPERAGENT_FEISHU_ROUTING_CONFIG, path = process.env.DSH_SUPERAGENT_FEISHU_ROUTING_DB
     if (file === undefined && path === undefined) return
     if (!file || !path || !isAbsolute(file) || !isAbsolute(path)) throw new Error('Shared Feishu routing requires absolute manifest and database paths')
-    return new SharedFeishuRouting(path, JSON.parse(readFileSync(file, 'utf8')))
+    const registry = process.env.DSH_SUPERAGENT_PROJECT_REGISTRY ?? join(dirname(path), 'registry.sqlite')
+    if (!isAbsolute(registry)) throw new Error('Managed project registry requires an absolute path')
+    return new SharedFeishuRouting(path, JSON.parse(readFileSync(file, 'utf8')), registry)
   }
 
-  constructor(path: string, manifest: unknown) {
-    this.config = Manifest.parse(manifest)
+  constructor(path: string, manifest: unknown, registryPath?: string) {
+    const baseline = Manifest.parse(manifest)
+    this.group = { chatId: baseline.chatId, since: baseline.since, intentSince: baseline.intentSince }
+    this.registry = new FeishuProjectRegistry(registryPath, baseline)
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     try {
@@ -85,6 +83,12 @@ export class SharedFeishuRouting {
           FOREIGN KEY(chatId,rootId) REFERENCES feishu_topic(chatId,rootId)
         );
         CREATE INDEX IF NOT EXISTS feishu_inbox_pending ON feishu_message(chatId,seq) WHERE payload IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS feishu_project_topics ON feishu_topic(chatId,repository,rootId);
+        CREATE INDEX IF NOT EXISTS feishu_topic_receipts ON feishu_message(chatId,rootId,seq DESC);
+        CREATE TABLE IF NOT EXISTS feishu_config_applied (
+          chatId TEXT NOT NULL, repository TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL,
+          revision TEXT NOT NULL, appliedAt TEXT NOT NULL, PRIMARY KEY(chatId,repository,role)
+        );
         CREATE TABLE IF NOT EXISTS feishu_deferred (
           chatId TEXT NOT NULL, messageId TEXT NOT NULL, rootId TEXT, parentId TEXT, threadId TEXT, at TEXT NOT NULL,
           payload TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY(chatId,messageId)
@@ -103,7 +107,29 @@ export class SharedFeishuRouting {
         CREATE TABLE IF NOT EXISTS feishu_control (
           chatId TEXT NOT NULL, messageId TEXT NOT NULL, rootId TEXT NOT NULL, PRIMARY KEY(chatId,messageId)
         )`)
+      this.atomic(() => {
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('feishu_message') WHERE name='rejection'").get())
+          this.db.exec('ALTER TABLE feishu_message ADD COLUMN rejection TEXT')
+      })
     } catch (error) { this.db.close(); throw error }
+  }
+
+  /** Only the active source loop attests to loading an edit. The primary is ingress and a target for its own repo. */
+  confirmLoaded(repository: string, primary: boolean): void {
+    const { revisions, config } = this.registry.read()
+    if (this.acknowledged === revisions) return
+    const changed = [...revisions].filter(([repo, version]) => (primary || repo === repository.toLowerCase())
+      && this.acknowledged?.get(repo) !== version)
+    if (changed.length) this.atomic(() => {
+      const update = this.db.prepare(`INSERT INTO feishu_config_applied(chatId,repository,role,revision,appliedAt)
+        VALUES (?,?,?,?,?) ON CONFLICT(chatId,repository,role) DO UPDATE SET revision=excluded.revision,appliedAt=excluded.appliedAt`)
+      const at = new Date().toISOString()
+      for (const [repo, revision] of changed) {
+        if (primary) update.run(config.chatId, repo, 'ingress', revision, at)
+        if (repo === repository.toLowerCase()) update.run(config.chatId, repo, 'target', revision, at)
+      }
+    })
+    this.acknowledged = revisions
   }
 
   /** Called by the primary ingress for live delivery and history recovery. Independent topic roots are never merged. */
@@ -111,7 +137,7 @@ export class SharedFeishuRouting {
     const { chatId, since, projects } = this.config
     if (trigger.source !== 'feishu' || trigger.meta.chatId !== chatId || trigger.meta.direct !== false || !trigger.human
       || !id(trigger.meta.messageId) || trigger.id !== feishuTriggerId(String(trigger.meta.messageId))
-      || !(Date.parse(trigger.at) >= Date.parse(since)) || !projects.some(p => p.allowedUsers.includes(trigger.actor.id))) return
+      || !(Date.parse(trigger.at) >= Date.parse(since)) || !projects.some(p => allowedAt(p, trigger.actor.id, Date.parse(trigger.at)))) return
     this.atomic(() => {
       // A reply can arrive before its root via WebSocket. Keep unresolved replies briefly for recovery, then forget them.
       this.db.prepare(`DELETE FROM feishu_deferred AS d WHERE received < ? AND NOT EXISTS
@@ -128,7 +154,7 @@ export class SharedFeishuRouting {
 
   private children(root: string | null, parent: string, thread?: string | null): Trigger[] {
     return this.db.prepare(`SELECT payload FROM feishu_deferred WHERE chatId=? AND
-      (rootId=? OR parentId=? OR threadId=?) ORDER BY at,messageId`).all(this.config.chatId, root, parent, thread ?? null)
+      (rootId=? OR parentId=? OR threadId=?) ORDER BY at,messageId`).all(this.group.chatId, root, parent, thread ?? null)
       .map(row => JSON.parse(String(row.payload)))
   }
 
@@ -149,7 +175,7 @@ export class SharedFeishuRouting {
         rootId=COALESCE(feishu_deferred.rootId,excluded.rootId), parentId=COALESCE(feishu_deferred.parentId,excluded.parentId),
         threadId=COALESCE(feishu_deferred.threadId,excluded.threadId),
         payload=CASE WHEN feishu_deferred.rootId IS NULL AND excluded.rootId IS NOT NULL THEN excluded.payload ELSE feishu_deferred.payload END`)
-      .run(this.config.chatId, String(trigger.meta.messageId), root ?? null, parent ?? null, thread ?? null, trigger.at, JSON.stringify(trigger), Date.now())
+      .run(this.group.chatId, String(trigger.meta.messageId), root ?? null, parent ?? null, thread ?? null, trigger.at, JSON.stringify(trigger), Date.now())
   }
 
   private record(trigger: Trigger): { root: string | null; thread?: string } | undefined {
@@ -183,7 +209,7 @@ export class SharedFeishuRouting {
         this.forgetDeferred(message)
         return { root: message, ...(thread && { thread }) }
       }
-      if (!project.allowedUsers.includes(trigger.actor.id)) return
+      if (!allowedAt(project, trigger.actor.id, Date.parse(trigger.at))) return
       canonical = message
       this.db.prepare('INSERT INTO feishu_topic(chatId,rootId,repository) VALUES (?,?,?)').run(chatId, canonical, project.repository)
     }
@@ -199,7 +225,7 @@ export class SharedFeishuRouting {
         this.db.prepare('INSERT OR IGNORE INTO feishu_control VALUES (?,?,?)').run(chatId, message, canonical)
         this.forgetDeferred(message)
         const selected = matches.length === 1 ? matches[0] : undefined
-        if (selected && trigger.actor.id === decision.sender && selected.allowedUsers.includes(decision.sender)) this.bind(decision, selected, 'confirmed')
+        if (selected && trigger.actor.id === decision.sender && allowedAt(selected, decision.sender, decision.at)) this.bind(decision, selected, 'confirmed')
         return { root: null }
       }
       this.defer(trigger, canonical, parent, thread)
@@ -222,7 +248,7 @@ export class SharedFeishuRouting {
     const owner = this.db.prepare('SELECT repository FROM feishu_topic WHERE chatId=? AND rootId=?').get(chatId, canonical)
     const project = projects.find(p => p.repository.toLowerCase() === String(owner?.repository).toLowerCase())
     this.forgetDeferred(message)
-    if (!project?.allowedUsers.includes(trigger.actor.id)) return
+    if (!allowedAt(project, trigger.actor.id, Date.parse(trigger.at))) return
     const addedThread = thread && this.db.prepare('INSERT OR IGNORE INTO feishu_topic_alias(chatId,threadId,rootId) VALUES (?,?,?)').run(chatId, thread, canonical).changes
     const normalized: Trigger = {
       ...trigger, ticketTopicRoot: feishuTriggerId(canonical), threads: [{ source: 'feishu', id: feishuThreadId(chatId, canonical, message) }],
@@ -234,37 +260,37 @@ export class SharedFeishuRouting {
   }
 
   private forgetDeferred(messageId: string): void {
-    this.db.prepare('DELETE FROM feishu_deferred WHERE chatId=? AND messageId=?').run(this.config.chatId, messageId)
+    this.db.prepare('DELETE FROM feishu_deferred WHERE chatId=? AND messageId=?').run(this.group.chatId, messageId)
   }
 
   private enabledAt(at: number): boolean {
-    return !!this.config.intentSince && at >= Date.parse(this.config.intentSince)
+    return !!this.group.intentSince && at >= Date.parse(this.group.intentSince)
   }
 
   private resolution(rootId: string): Resolution | undefined {
-    return this.db.prepare('SELECT * FROM feishu_resolution WHERE chatId=? AND rootId=?').get(this.config.chatId, rootId) as unknown as Resolution | undefined
+    return this.db.prepare('SELECT * FROM feishu_resolution WHERE chatId=? AND rootId=?').get(this.group.chatId, rootId) as unknown as Resolution | undefined
   }
 
   private eligible(row: Resolution): ProjectEntry[] {
-    return this.enabledAt(row.at) ? this.config.projects.filter(p => p.allowedUsers.includes(row.sender)) : []
+    return this.enabledAt(row.at) ? this.config.projects.filter(p => allowedAt(p, row.sender, row.at)) : []
   }
 
   private bind(row: Resolution, project: ProjectEntry, method: string): void {
     // The claim, original message delivery and deferred replies commit together. The root stays the worker's real origin.
-    this.db.prepare('INSERT INTO feishu_topic(chatId,rootId,repository) VALUES (?,?,?)').run(this.config.chatId, row.rootId, project.repository)
+    this.db.prepare('INSERT INTO feishu_topic(chatId,rootId,repository) VALUES (?,?,?)').run(this.group.chatId, row.rootId, project.repository)
     this.db.prepare("UPDATE feishu_resolution SET state='bound',method=?,payload=NULL WHERE chatId=? AND rootId=?")
-      .run(method, this.config.chatId, row.rootId)
+      .run(method, this.group.chatId, row.rootId)
     const trigger: Trigger = JSON.parse(row.payload!)
     if (row.threadId) trigger.meta.threadId = row.threadId
     this.drain([trigger])
   }
 
   private outstanding(states: string[], limit: number) {
-    if (!this.config.intentSince) return []
+    if (!this.group.intentSince) return []
     const result: { row: Resolution; projects: ProjectEntry[] }[] = []
     const statesSql = states.map(() => '?').join(',')
     const rows = this.db.prepare(`SELECT * FROM feishu_resolution WHERE chatId=? AND at>=? AND retryAt<=?
-      AND state IN (${statesSql}) ORDER BY at,rootId`).iterate(this.config.chatId, Date.parse(this.config.intentSince), Date.now(), ...states)
+      AND state IN (${statesSql}) ORDER BY at,rootId`).iterate(this.group.chatId, Date.parse(this.group.intentSince), Date.now(), ...states)
     for (const item of rows) {
       const row = item as unknown as Resolution, projects = this.eligible(row)
       if (projects.length) result.push({ row, projects })
@@ -286,13 +312,13 @@ export class SharedFeishuRouting {
       if (!projects.length) return
       const project = projects.find(p => p.repository.toLowerCase() === repository?.toLowerCase())
       if (project) this.bind(row, project, method)
-      else this.db.prepare("UPDATE feishu_resolution SET state='question' WHERE chatId=? AND rootId=?").run(this.config.chatId, rootId)
+      else this.db.prepare("UPDATE feishu_resolution SET state='question' WHERE chatId=? AND rootId=?").run(this.group.chatId, rootId)
     })
   }
 
   pendingQuestions(limit = 8) {
     return this.outstanding(['question'], limit).map(({ row, projects }) => ({
-      rootId: row.rootId, repositories: projects.map(p => p.repository), key: key('feishu-choose-project', this.config.chatId, row.rootId),
+      rootId: row.rootId, repositories: projects.map(p => p.repository), key: key('feishu-choose-project', this.group.chatId, row.rootId),
     }))
   }
 
@@ -302,7 +328,7 @@ export class SharedFeishuRouting {
       const row = this.resolution(rootId)
       if (row?.state !== 'question' || !this.eligible(row).length) return
       const first = this.db.prepare('UPDATE feishu_resolution SET questionAttempted=1 WHERE chatId=? AND rootId=? AND questionAttempted=0')
-        .run(this.config.chatId, rootId).changes
+        .run(this.group.chatId, rootId).changes
       return first ? 'first' : 'reconcile'
     })
   }
@@ -312,31 +338,31 @@ export class SharedFeishuRouting {
       const row = this.resolution(rootId)
       if (row?.state !== 'question' || !this.eligible(row).length) return
       if (threadId && ((row.threadId && row.threadId !== threadId) || this.db.prepare(
-        'SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=? AND rootId<>?').get(this.config.chatId, threadId, rootId))) {
+        'SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=? AND rootId<>?').get(this.group.chatId, threadId, rootId))) {
         throw new Error('Feishu clarification returned a different topic')
       }
       this.db.prepare("UPDATE feishu_resolution SET state='asked',questionId=?,threadId=COALESCE(threadId,?),retryAt=0 WHERE chatId=? AND rootId=?")
-        .run(messageId ?? null, threadId ?? null, this.config.chatId, rootId)
+        .run(messageId ?? null, threadId ?? null, this.group.chatId, rootId)
       this.drain(this.children(rootId, messageId ?? rootId, threadId ?? row.threadId))
     })
   }
 
   retryQuestion(rootId: string): void {
     this.db.prepare("UPDATE feishu_resolution SET retryAt=? WHERE chatId=? AND rootId=? AND state='question'")
-      .run(Date.now() + 30_000, this.config.chatId, rootId)
+      .run(Date.now() + 30_000, this.group.chatId, rootId)
   }
 
   discardQuestion(rootId: string): void {
-    this.db.prepare("UPDATE feishu_resolution SET state='gone',payload=NULL WHERE chatId=? AND rootId=? AND state IN ('classify','question','asked')").run(this.config.chatId, rootId)
+    this.db.prepare("UPDATE feishu_resolution SET state='gone',payload=NULL WHERE chatId=? AND rootId=? AND state IN ('classify','question','asked')").run(this.group.chatId, rootId)
   }
 
   unresolvedTopics(): { rootId: string; at: string; threadId?: string }[] {
-    if (!this.config.intentSince) return []
-    const allowed = new Set(this.config.projects.flatMap(project => project.allowedUsers))
+    if (!this.group.intentSince) return []
+    const projects = this.config.projects
     // A question-send retry delay does not invalidate its history cursor or its place in the recovery queue.
     const rows = this.db.prepare(`SELECT rootId, at, threadId, sender FROM feishu_resolution WHERE chatId=? AND at>=?
-      AND state IN ('classify','question','asked') ORDER BY at,rootId`).all(this.config.chatId, Date.parse(this.config.intentSince))
-    return rows.filter(row => allowed.has(String(row.sender))).map(row => ({
+      AND state IN ('classify','question','asked') ORDER BY at,rootId`).all(this.group.chatId, Date.parse(this.group.intentSince))
+    return rows.filter(row => projects.some(project => allowedAt(project, String(row.sender), Number(row.at)))).map(row => ({
       rootId: String(row.rootId), at: new Date(Number(row.at)).toISOString(), ...(row.threadId && { threadId: String(row.threadId) }),
     }))
   }
@@ -345,34 +371,34 @@ export class SharedFeishuRouting {
     if (!this.config.projects.some(p => p.repository.toLowerCase() === repository.toLowerCase())) return []
     return this.db.prepare(`SELECT m.payload FROM feishu_message m JOIN feishu_topic t USING(chatId,rootId)
       WHERE m.chatId=? AND t.repository=? AND m.payload IS NOT NULL ORDER BY m.seq LIMIT ?`)
-      .all(this.config.chatId, repository, limit).map(row => JSON.parse(String(row.payload)))
+      .all(this.group.chatId, repository, limit).map(row => JSON.parse(String(row.payload)))
   }
 
   /** Clear the body only after local intake commits; the receipt remains for replay deduplication and ownership checks. */
-  ack(repository: string, triggerId: string): void {
-    this.db.prepare(`UPDATE feishu_message SET payload=NULL WHERE chatId=? AND triggerId=?
-      AND rootId IN (SELECT rootId FROM feishu_topic WHERE chatId=? AND repository=?)`).run(this.config.chatId, triggerId, this.config.chatId, repository)
+  ack(repository: string, triggerId: string, rejection?: 'project_allowlist' | 'shared_allowlist'): void {
+    this.db.prepare(`UPDATE feishu_message SET payload=NULL,rejection=? WHERE chatId=? AND triggerId=? AND payload IS NOT NULL
+      AND rootId IN (SELECT rootId FROM feishu_topic WHERE chatId=? AND repository=?)`).run(rejection ?? null, this.group.chatId, triggerId, this.group.chatId, repository)
   }
 
   owns(repository: string, chatId: string, messageId: string): boolean {
-    return chatId === this.config.chatId && this.config.projects.some(p => p.repository.toLowerCase() === repository.toLowerCase())
+    return chatId === this.group.chatId && this.config.projects.some(p => p.repository.toLowerCase() === repository.toLowerCase())
       && !!this.db.prepare(`SELECT 1 FROM feishu_message m JOIN feishu_topic t USING(chatId,rootId)
       WHERE m.chatId=? AND m.messageId=? AND t.repository=?`).get(chatId, messageId, repository)
   }
 
   hasBoundTopic(chatId: string, threadId: string): boolean {
-    return chatId === this.config.chatId && !!this.db.prepare('SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=?').get(chatId, threadId)
+    return chatId === this.group.chatId && !!this.db.prepare('SELECT 1 FROM feishu_topic_alias WHERE chatId=? AND threadId=?').get(chatId, threadId)
   }
 
   hasTopic(chatId: string, threadId: string): boolean {
-    return this.hasBoundTopic(chatId, threadId) || (chatId === this.config.chatId && !!this.db.prepare(
+    return this.hasBoundTopic(chatId, threadId) || (chatId === this.group.chatId && !!this.db.prepare(
       "SELECT 1 FROM feishu_resolution WHERE chatId=? AND threadId=? AND state IN ('classify','question','asked')").get(chatId, threadId))
   }
 
   deferredThread(chatId: string, messageId: string): string | undefined {
-    if (chatId !== this.config.chatId) return
+    if (chatId !== this.group.chatId) return
     return id(this.db.prepare('SELECT threadId FROM feishu_deferred WHERE chatId=? AND messageId=?').get(chatId, messageId)?.threadId)
   }
 
-  close(): void { this.db.close() }
+  close(): void { this.registry.close(); this.db.close() }
 }

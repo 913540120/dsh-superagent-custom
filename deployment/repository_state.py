@@ -164,8 +164,8 @@ def check_pair(settings, chat_id, cli):
     config = source.get("config", {})
     chats = config.get("chats", [])
     if (not source.get("enabled") or config.get("cli") != cli or config.get("otherChats") != "none"
-            or config.get("directMessages") is not False or len(chats) != 1
-            or chats[0].get("chatId") != chat_id or chats[0].get("listen") != "mentions"):
+            or config.get("directMessages") is not False or len(chats) != (1 if chat_id else 0)
+            or (chat_id and (chats[0].get("chatId") != chat_id or chats[0].get("listen") != "mentions"))):
         raise ValueError("已保存的飞书来源与登记不符。请核对仓库原先绑定的专属群。")
 
 
@@ -174,8 +174,8 @@ def check_group_history(state, chat_id, repository=None):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trigger'").fetchone():
             return
         others = """SELECT 1 FROM trigger AS e WHERE json_extract(e.value,'$.source')='feishu'
-                    AND json_extract(e.value,'$.meta.chatId') IS NOT ?"""
-        if not db.execute(others + " LIMIT 1", (chat_id,)).fetchone():
+                    AND (? IS NULL OR json_extract(e.value,'$.meta.chatId') IS NOT ?)"""
+        if not db.execute(others + " LIMIT 1", (chat_id, chat_id)).fetchone():
             return
         # Preserve historical topics across restarts. Only a matching durable
         # routing receipt authorizes shared-group history in a project database.
@@ -187,7 +187,7 @@ def check_group_history(state, chat_id, repository=None):
                   AND m.messageId=json_extract(e.value,'$.meta.messageId')
                   AND m.rootId=json_extract(e.value,'$.meta.sharedFeishuRoot')
                   AND m.triggerId=e.id AND t.repository=? COLLATE NOCASE
-            ) LIMIT 1""", (chat_id, repository)).fetchone()
+            ) LIMIT 1""", (chat_id, chat_id, repository)).fetchone()
             if not unknown:
                 return
         raise ValueError("已有历史包含其他飞书群的消息，需要先核对历史归属。原有记录已保留。")
@@ -199,12 +199,13 @@ def _set_group(settings, allowed, pair):
         raise ValueError("模板仓库缺少飞书派活名单，请先配置派活人。")
     source = settings["sources"].setdefault("feishu", {"config": {}})
     source["enabled"] = True
-    source["config"].update(cli=cli, chats=[{"chatId": chat_id, "name": chat_name[:60], "listen": "mentions"}],
+    chats = [{"chatId": chat_id, "name": chat_name[:60], "listen": "mentions"}] if chat_id else []
+    source["config"].update(cli=cli, chats=chats,
                             directMessages=False, otherChats="none")
     settings["policy"]["sources"]["feishu"] = {
         "allowed": allowed, "bots": [], "syncChat": "",
         "admission": {chat_id: {"listedUnaddressed": "ignore", "unlistedAddressed": "ignore",
-                                "unlistedUnaddressed": "ignore"}},
+                                "unlistedUnaddressed": "ignore"}} if chat_id else {},
     }
 
 

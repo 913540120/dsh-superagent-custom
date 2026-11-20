@@ -1,5 +1,7 @@
 """Local project registry and switch jobs for the SuperAgent panel."""
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -16,7 +18,8 @@ from urllib.error import URLError
 
 import switch_repository as switch
 import project_runtime as runtime
-from repository_state import check_group_history, check_pair, never_bound, project_settings, snapshot_config, validate_target
+import repository_state
+from repository_state import check_group_history, check_pair, never_bound, project_settings, repo_of, snapshot_config, validate_target
 
 REGISTRY = switch.HOME / ".dsh/project-manager/registry.sqlite"
 LOCK = Path("/run/superagent-repository-switch.lock")
@@ -26,12 +29,84 @@ WORKER_POOL = os.environ.get("DSH_SUPERAGENT_WORKER_POOL")
 ROUTING_CONFIG = os.environ.get("DSH_SUPERAGENT_FEISHU_ROUTING_CONFIG")
 
 
-def shared_feishu():
+def routing_manifest():
     if not ROUTING_CONFIG:
         return None
-    config = json.loads(Path(ROUTING_CONFIG).read_text(encoding="utf-8"))
-    return {"chatId": config["chatId"], "chatName": config.get("chatName") or config["chatId"],
-            "repositories": [p["repository"] for p in config["projects"]]}
+    return json.loads(Path(ROUTING_CONFIG).read_text(encoding="utf-8"))
+
+
+def legacy_entry(manifest, repository):
+    if manifest:
+        for entry in manifest["projects"]:
+            if entry["repository"].lower() == repository.lower():
+                return entry
+    return None
+
+
+def legacy_revision(project, manifest):
+    data = [project["repositoryId"], project["repository"], project["chatId"], legacy_entry(manifest, project["repository"])]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def allowed_people(settings):
+    users = settings["policy"]["sources"].get("feishu", {}).get("allowed", [])
+    return [{"id": u["id"], **({"name": u["name"]} if u.get("name") else {})} for u in users
+            if isinstance(u, dict) and isinstance(u.get("id"), str) and re.fullmatch(r"ou_[A-Za-z0-9]+", u["id"])]
+
+
+def project_people(state):
+    try:
+        if state.exists():
+            configured = project_settings(state)
+            if not never_bound(configured):
+                return allowed_people(configured)
+        # Newly provisioned or never-bound projects adopt the template's existing human allowlist.
+        return allowed_people(project_settings(switch.ORIGINAL))
+    except (ValueError, OSError, sqlite3.Error, KeyError):
+        return []
+
+
+def routing_acknowledgements(chat_id):
+    if not repository_state.ROUTING_DB:
+        return {}
+    path = Path(repository_state.ROUTING_DB)
+    if not path.is_absolute():
+        return {}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            return {(repo.lower(), role): revision for repo, role, revision in db.execute(
+                "SELECT repository,role,revision FROM feishu_config_applied WHERE chatId=?", (chat_id,))}
+    except sqlite3.Error:
+        # An old or offline routing process cannot confirm a newly saved revision.
+        return {}
+
+
+def feishu_ready(active):
+    return active is not None and active.get("health", {}).get("feishu", {}).get("state") == "ready"
+
+
+def validate_shared(shared, manifest):
+    if shared is None:
+        return None
+    if not isinstance(shared, dict) or set(shared) != {"chatId", "description", "signals", "allowedUsers"}:
+        raise ValueError("共享群设置格式无效。")
+    if not manifest or shared["chatId"] != manifest["chatId"]:
+        raise ValueError("请选择部署已配置的共享飞书群。")
+    description = shared["description"].strip() if isinstance(shared["description"], str) else ""
+    signals, users = shared["signals"], shared["allowedUsers"]
+    if not 1 <= len(description) <= 800:
+        raise ValueError("请填写 1 至 800 字的项目用途。")
+    if (not isinstance(signals, list) or not 1 <= len(signals) <= 32
+            or any(not isinstance(s, str) or not 2 <= len(s.strip()) <= 100 for s in signals)):
+        raise ValueError("请填写 1 至 32 个项目特征词，每项 2 至 100 字。")
+    signals = [s.strip() for s in signals]
+    if len({s.casefold() for s in signals}) != len(signals):
+        raise ValueError("项目特征词重复。")
+    if (not isinstance(users, list) or not 1 <= len(users) <= 256
+            or any(not isinstance(u, str) or not re.fullmatch(r"ou_[a-zA-Z0-9]+", u) for u in users)
+            or len(set(users)) != len(users)):
+        raise ValueError("请选择有效且不重复的飞书派活人员。")
+    return {"chatId": manifest["chatId"], "description": description, "signals": signals, "allowedUsers": users}
 
 
 def global_workers():
@@ -107,7 +182,7 @@ class Registry:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS projects (
                     repositoryId TEXT PRIMARY KEY, repository TEXT COLLATE NOCASE NOT NULL UNIQUE,
-                    chatId TEXT NOT NULL UNIQUE, chatName TEXT NOT NULL);
+                    chatId TEXT UNIQUE, chatName TEXT);
                 CREATE TABLE IF NOT EXISTS operation (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, repository TEXT NOT NULL,
                     status TEXT NOT NULL, error TEXT, previousState TEXT NOT NULL);
@@ -115,7 +190,19 @@ class Registry:
                     repositoryId TEXT PRIMARY KEY REFERENCES projects(repositoryId),
                     port INTEGER NOT NULL UNIQUE CHECK(port BETWEEN 39100 AND 39999),
                     wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1)));
+                CREATE TABLE IF NOT EXISTS projectRouting (
+                    repositoryId TEXT PRIMARY KEY REFERENCES projects(repositoryId), repository TEXT COLLATE NOCASE NOT NULL UNIQUE,
+                    sharedChatId TEXT, description TEXT NOT NULL, signals TEXT NOT NULL, allowedUsers TEXT NOT NULL,
+                    dedicatedChatId TEXT, revision TEXT NOT NULL, sharedSince TEXT, userSince TEXT NOT NULL, dedicatedSince TEXT);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if any(row["name"] == "chatId" and row["notnull"] for row in db.execute("PRAGMA table_info(projects)")):
+                # Preserve registry IDs and external references. A NULL chat reserves no dedicated group.
+                db.execute("""CREATE TABLE projects_nullable(repositoryId TEXT PRIMARY KEY,
+                    repository TEXT COLLATE NOCASE NOT NULL UNIQUE, chatId TEXT UNIQUE, chatName TEXT)""")
+                db.execute("INSERT INTO projects_nullable SELECT repositoryId,repository,chatId,chatName FROM projects")
+                db.execute("DROP TABLE projects")
+                db.execute("ALTER TABLE projects_nullable RENAME TO projects")
 
     @contextmanager
     def db(self):
@@ -137,9 +224,68 @@ class Registry:
                        (repo_id, slug, chat["chatId"], chat["chatName"]))
         return {"repository": slug, "repositoryId": repo_id, **chat}
 
+    def routing(self, project_id=None):
+        with self.db() as db:
+            rows = db.execute("SELECT * FROM projectRouting WHERE repositoryId=?", (project_id,)) if project_id else db.execute("SELECT * FROM projectRouting")
+            return {row["repositoryId"]: dict(row) for row in rows}
+
+    def configure(self, slug, repo_id, dedicated, shared, revision, manifest, *, primary=False):
+        repo_id = runtime.numeric_id(str(repo_id))
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        chat_id = dedicated["chatId"] if dedicated else None
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            project = db.execute("SELECT * FROM projects WHERE repositoryId=? OR repository=?", (repo_id, slug)).fetchone()
+            if project and (project["repositoryId"] != repo_id or project["repository"].lower() != slug.lower()):
+                raise Conflict("GitHub 仓库身份与原登记不符，请核对原项目。")
+            saved = db.execute("SELECT * FROM projectRouting WHERE repositoryId=?", (repo_id,)).fetchone()
+            current = saved["revision"] if saved else legacy_revision(project, manifest) if project else None
+            if revision != current:
+                raise Conflict("项目设置已更改，请刷新项目列表后重新保存。")
+            if chat_id:
+                claim = db.execute("SELECT repositoryId FROM projects WHERE chatId=?", (chat_id,)).fetchone()
+                if claim and claim[0] != repo_id:
+                    raise Conflict("该专属群已归属另一个项目，不能重新指派历史话题。")
+                if project and project["chatId"] and project["chatId"] != chat_id:
+                    raise Conflict("该仓库已有历史专属群。可以停用或恢复原群；更换专属群需要迁移历史话题。")
+            if not project:
+                db.execute("INSERT INTO projects VALUES (?,?,?,?)", (repo_id, slug, chat_id, dedicated["chatName"] if dedicated else None))
+            elif dedicated:
+                db.execute("UPDATE projects SET chatId=?,chatName=? WHERE repositoryId=?", (chat_id, dedicated["chatName"], repo_id))
+            original = legacy_entry(manifest, slug)
+            old_shared = saved["sharedChatId"] if saved else (manifest["chatId"] if original else None)
+            old_since = saved["sharedSince"] if saved else (manifest["since"] if original else None)
+            user_since = json.loads(saved["userSince"]) if saved else {u: old_since for u in (original or {}).get("allowedUsers", [])}
+            old_dedicated = saved["dedicatedChatId"] if saved else (project["chatId"] if project else None)
+            dedicated_since = saved["dedicatedSince"] if saved else None
+            if shared:
+                shared_since = old_since if old_shared == shared["chatId"] else now
+                user_since = {u: (user_since.get(u, now) if old_shared == shared["chatId"] else now) for u in shared["allowedUsers"]}
+            else:
+                shared_since, user_since = None, {}
+            if chat_id != old_dedicated or (not saved and not primary):
+                dedicated_since = now if chat_id else None
+            db.execute("""INSERT INTO projectRouting (repositoryId,repository,sharedChatId,description,signals,allowedUsers,
+                          dedicatedChatId,revision,sharedSince,userSince,dedicatedSince) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(repositoryId) DO UPDATE SET repository=excluded.repository,
+                          sharedChatId=excluded.sharedChatId,description=excluded.description,signals=excluded.signals,
+                          allowedUsers=excluded.allowedUsers,dedicatedChatId=excluded.dedicatedChatId,revision=excluded.revision,
+                          sharedSince=excluded.sharedSince,userSince=excluded.userSince,dedicatedSince=excluded.dedicatedSince""",
+                       (repo_id, slug, shared["chatId"] if shared else None, shared["description"] if shared else "",
+                        json.dumps(shared["signals"] if shared else [], ensure_ascii=False), json.dumps(shared["allowedUsers"] if shared else []),
+                        chat_id, uuid.uuid4().hex, shared_since, json.dumps(user_since), dedicated_since))
+
     def projects(self):
         with self.db() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM projects ORDER BY repository")]
+            return [self.runtime_project(row) for row in db.execute("""SELECT p.*, r.revision FROM projects p
+                LEFT JOIN projectRouting r USING(repositoryId) ORDER BY p.repository""")]
+
+    @staticmethod
+    def runtime_project(row):
+        project = dict(row)
+        if project.pop("revision") is not None:
+            project["managedRouting"] = True
+        return project
 
     def project_runtime_rows(self, project_id=None):
         query = "SELECT p.*, r.port, r.wanted FROM projects p LEFT JOIN projectRuntime r USING(repositoryId)"
@@ -150,10 +296,11 @@ class Registry:
 
     def project(self, repository):
         with self.db() as db:
-            row = db.execute("SELECT * FROM projects WHERE repository=?", (repository,)).fetchone()
+            row = db.execute("""SELECT p.*, r.revision FROM projects p LEFT JOIN projectRouting r USING(repositoryId)
+                WHERE p.repository=?""", (repository,)).fetchone()
             if row is None:
                 raise ValueError("仓库尚未登记。")
-            return dict(row)
+            return self.runtime_project(row)
 
     def runtimes(self):
         with self.db() as db:
@@ -244,11 +391,47 @@ class Controller:
         self.launch = threading.Lock()
         self.control_lock = threading.Lock()
 
-    def status(self, project_id=None):
+    @staticmethod
+    def describe_routing(project, state, active, saved, manifest):
+        project["routingRevision"] = saved["revision"] if saved else legacy_revision(project, manifest)
+        project["availableUsers"] = project_people(state)
+        if project["chatId"]:
+            project["reservedChat"] = {"chatId": project["chatId"], "chatName": project["chatName"]}
+        if saved and saved["dedicatedChatId"] is None:
+            project.update(chatId=None, chatName=None)
+        initial = legacy_entry(manifest, project["repository"])
+        shared = None
+        if saved and saved["sharedChatId"]:
+            shared = {"chatId": saved["sharedChatId"], "description": saved["description"],
+                      "signals": json.loads(saved["signals"]), "allowedUsers": json.loads(saved["allowedUsers"])}
+        elif not saved and initial:
+            intent = initial.get("intent", {})
+            shared = {"chatId": manifest["chatId"], "description": intent.get("description", ""),
+                      "signals": intent.get("signals", []), "allowedUsers": initial["allowedUsers"]}
+        if shared:
+            users = {u["id"] for u in project["availableUsers"]}
+            shared["effectiveUsers"] = [u for u in shared["allowedUsers"] if u in users]
+            if not manifest or shared["chatId"] != manifest["chatId"]:
+                shared.update(status="blocked", reason="该共享群与已部署入口不符，请检查共享群配置。")
+            elif not shared["effectiveUsers"]:
+                shared.update(status="blocked", reason="共享群与项目飞书授权没有共同派活人，请核对项目飞书授权。")
+            elif not feishu_ready(active) or active.get("paused"):
+                shared.update(status="pending", reason="等待项目启动、恢复处理并连接飞书。")
+            else:
+                shared["status"] = "active"
+                if len(shared["effectiveUsers"]) != len(shared["allowedUsers"]):
+                    shared["reason"] = "部分人员缺少项目飞书授权；只有实际生效名单中的人可以派活。"
+        project["shared"] = shared
+
+    def status(self, project_id=None, *, details=False):
         primary = snapshot_config(switch.PROFILE)[1]
         operation = self.registry.operation()
         current = None
         projects = []
+        include_routing = not project_id or details
+        manifest = routing_manifest() if include_routing else None
+        routes = self.registry.routing(project_id) if include_routing else {}
+        ingress_online = None
         for project in self.registry.project_runtime_rows(project_id):
             slug = project["repository"]
             state = switch.locations(slug, int(runtime.numeric_id(project["repositoryId"])))[0]
@@ -256,6 +439,8 @@ class Controller:
             recorded_port, wanted = project.pop("port"), project.pop("wanted")
             port = runtime.PRIMARY_PORT if main else recorded_port
             active = ready_view(port, state, slug) if port else None
+            if main:
+                ingress_online = feishu_ready(active)
             info = {"primary": main, "port": None, "status": "offline", "paused": None}
             if active is not None:
                 info.update(status="online", port=port, paused=active["paused"])
@@ -267,22 +452,43 @@ class Controller:
                     info["error"] = operation["error"]
             elif main or wanted:
                 info.update(status="failed", error="项目运行实例未就绪，稍后可重试。")
+            if include_routing:
+                self.describe_routing(project, state, active, routes.get(project["repositoryId"]), manifest)
             projects.append({**project, "runtime": info})
+        managed = [p for p in projects if p["repositoryId"] in routes and p.get("shared") and p["shared"]["status"] == "active"]
+        if manifest and managed:
+            if ingress_online is None:
+                try:
+                    ingress_online = feishu_ready(ready_view(runtime.PRIMARY_PORT, primary, repo_of(primary)))
+                except (ValueError, OSError, sqlite3.Error, KeyError):
+                    ingress_online = False
+            acks = routing_acknowledgements(manifest["chatId"])
+            for p in managed:
+                key = p["repository"].lower()
+                if not ingress_online or any(acks.get((key, role)) != p["routingRevision"] for role in ("ingress", "target")):
+                    p["shared"].update(status="pending", reason="设置已保存，等待共享群入口和项目实例确认同一版本。")
         if project_id is not None:
             return projects[0] if projects else None
         result = {"mode": "parallel", "current": current, "projects": projects, "operation": operation}
         workers = global_workers()
         if workers is not None:
             result["globalWorkers"] = workers
-        shared = shared_feishu()
-        if shared:
-            result["sharedFeishu"] = shared
+        if manifest:
+            repos = {p["repository"].lower(): p["repository"] for p in manifest["projects"]}
+            for saved in routes.values():
+                repo = saved["repository"]
+                if saved["sharedChatId"] == manifest["chatId"]:
+                    repos[repo.lower()] = repo
+                else:
+                    repos.pop(repo.lower(), None)
+            result["sharedFeishu"] = {"chatId": manifest["chatId"], "chatName": manifest.get("chatName") or manifest["chatId"],
+                                      "repositories": list(repos.values()), "allowedUsers": project_people(switch.ORIGINAL)}
         return result
 
     def register(self, repository, chat_id):
         if not switch.valid_slug(repository) or not valid_chat(chat_id):
             raise ValueError("请输入 owner/repo 格式的仓库并选择有效的飞书群。")
-        shared = shared_feishu()
+        shared = routing_manifest()
         if shared and shared["chatId"] == chat_id:
             raise ValueError("该群已作为多个项目的共享群，请选择项目的专属群。")
         slug, repo_id = switch.inspect_repository(repository)
@@ -297,6 +503,40 @@ class Controller:
                     check_pair(settings, chat_id, switch.LARK)
                 check_group_history(state, chat_id, slug)
             return self.registry.register(slug, repo_id, chat)
+
+    def configure(self, repository, chat_id, shared, revision):
+        if not isinstance(repository, str) or not switch.valid_slug(repository) or (chat_id is not None and not valid_chat(chat_id)):
+            raise ValueError("请输入有效的 GitHub 仓库与飞书群。")
+        if revision is not None and (not isinstance(revision, str) or not 1 <= len(revision) <= 128):
+            raise ValueError("项目设置版本无效，请刷新后重试。")
+        manifest = routing_manifest()
+        shared = validate_shared(shared, manifest)
+        if not chat_id and not shared:
+            raise ValueError("请至少选择一个专属群或已有共享群。")
+        if manifest and manifest["chatId"] == chat_id:
+            raise ValueError("共享群不能作为任何项目的专属群。")
+        slug, repo_id = switch.inspect_repository(repository)
+        chats = {row["chatId"]: row for row in list_chats()}
+        if any(selected and selected not in chats for selected in (chat_id, shared and shared["chatId"])):
+            raise ValueError("机器人未加入所选群，请检查群机器人后刷新列表。")
+        state, clone, workspace = switch.locations(slug, repo_id)
+        with switch_lock():
+            rows = self.registry.project_runtime_rows(str(repo_id))
+            historical = rows[0]["chatId"] if rows else None
+            if state.exists():
+                validate_target(state, slug, clone, workspace)
+                settings = project_settings(state)
+                if not never_bound(settings):
+                    # A shared-only project can later add its first dedicated group through the registry overlay.
+                    source_chats = settings["sources"]["feishu"]["config"].get("chats", [])
+                    check_pair(settings, (historical or chat_id) if source_chats else None, switch.LARK)
+                check_group_history(state, historical or chat_id, slug)
+            available = {u["id"] for u in project_people(state)}
+            if shared and not set(shared["allowedUsers"]).issubset(available):
+                raise ValueError("所选人员缺少项目飞书授权。请刷新名单，或在项目的飞书派活策略中先授权。")
+            self.registry.configure(slug, repo_id, chats.get(chat_id), shared, revision, manifest,
+                                    primary=state == snapshot_config(switch.PROFILE)[1])
+        return self.status(str(repo_id), details=True)
 
     def start(self, repository):
         if not switch.valid_slug(repository):
@@ -385,7 +625,7 @@ class Handler(BaseHTTPRequestHandler):
             controller = self.server.controller
             if mutation:
                 size = int(self.headers.get("Content-Length", 0))
-                if not 0 < size <= 4096:
+                if not 0 < size <= 65536:
                     raise ValueError("无效请求。")
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict):
@@ -395,10 +635,17 @@ class Handler(BaseHTTPRequestHandler):
             elif not mutation and (selected := re.fullmatch(r"/projects/([0-9]{1,20})", self.path)):
                 result = controller.status(selected[1])
                 result, status = (result, 200) if result else ({"error": "Unknown project"}, 404)
+            elif not mutation and (selected := re.fullmatch(r"/projects/([0-9]{1,20})/receipts", self.path)):
+                from project_receipts import recent_receipts
+                rows = controller.registry.project_runtime_rows(selected[1])
+                manifest = routing_manifest()
+                result, status = ({"receipts": recent_receipts(rows[0], manifest["chatId"] if manifest else None)}, 200) if rows else ({"error": "Unknown project"}, 404)
             elif not mutation and self.path == "/chats":
                 result, status = {"chats": list_chats()}, 200
             elif mutation and self.path == "/projects/register" and set(body) == {"repository", "chatId"}:
                 result, status = {"project": controller.register(body["repository"], body["chatId"])}, 200
+            elif mutation and self.path == "/projects/configure" and set(body) == {"repository", "chatId", "shared", "revision"}:
+                result, status = {"project": controller.configure(body["repository"], body["chatId"], body["shared"], body["revision"])}, 200
             elif mutation and self.path == "/projects/enable" and set(body) == {"repository"}:
                 result, status = {"operation": controller.start(body["repository"])}, 202
             elif mutation and self.path == "/projects/switch":

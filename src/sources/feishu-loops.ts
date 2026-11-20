@@ -15,16 +15,13 @@ import { KV } from '../kv.ts'
 import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
 import { projectChatAllowed } from './feishu-project.ts'
+import { allowedAt, dedicatedConfig } from './feishu-project-registry.ts'
 import type { SharedFeishuRouting } from './feishu-routing.ts'
 import { classifyProjectIntent, type IntentAdvisor } from './feishu-project-intent.ts'
 import { IM_WORDS, wordCount } from '../infra/text.ts'
 
 export async function runFeishu(ctx: SourceContext, signal: AbortSignal, routing?: SharedFeishuRouting, advisor?: IntentAdvisor): Promise<void> {
   const satellite = process.env.DSH_SUPERAGENT_FEISHU_INGRESS === 'off'
-  if (satellite && routing) {
-    await ctx.ready
-    if (!ctx.configured() || !routing.config.projects.some(p => p.repository.toLowerCase() === ctx.deployment.repository.toLowerCase())) routing = undefined
-  }
   if (satellite && !routing) {
     const paused = health('paused', 'feishuIngressOff')
     ctx.report('feishu', paused)
@@ -33,7 +30,7 @@ export async function runFeishu(ctx: SourceContext, signal: AbortSignal, routing
   }
   const loops: Promise<void>[] = []
   if (!satellite) loops.push(watch(ctx, signal, routing), chatNamesLoop(ctx, signal))
-  if (!satellite && routing?.config.intentSince) loops.push(resolveSharedLoop(ctx, routing, signal, advisor))
+  if (!satellite && routing?.group.intentSince) loops.push(resolveSharedLoop(ctx, routing, signal, advisor))
   loops.push(backfillLoop(ctx, signal, routing, satellite))
   if (routing) loops.push(deliverShared(ctx, routing, satellite, signal))
   await Promise.allSettled(loops)
@@ -70,7 +67,7 @@ export async function advanceSharedIntents(ctx: SourceContext, routing: SharedFe
       const attempt = routing.beginQuestion(question.rootId)
       if (!attempt) continue
       // The platform's idempotency keys expire after an hour. After an interrupted send, look for the original native reply.
-      const previous = attempt === 'reconcile' ? await findChoicePrompt(commands, bot(ctx), routing.config.chatId, question.rootId, signal) : undefined
+      const previous = attempt === 'reconcile' ? await findChoicePrompt(commands, bot(ctx), routing.group.chatId, question.rootId, signal) : undefined
       if (!active()) return
       const result = previous ?? await replyInFeishuThread(commands, question.rootId, prompt, question.key, '--text')
       if (result.state === 'gone') routing.discardQuestion(question.rootId)
@@ -107,17 +104,29 @@ async function findChoicePrompt(commands: Commands, identity: FeishuBot, chatId:
     resource = page.next_resource
   }
 }
-const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
+const enabled = (ctx: SourceContext, routing?: SharedFeishuRouting): FeishuConfig | undefined => {
+  const config = ctx.config<FeishuConfig>(SOURCE)
+  return config && routing ? dedicatedConfig(config, routing.dedicated(ctx.deployment.repository)) : config
+}
 const bot = (ctx: SourceContext): FeishuBot => {
   const resolved = ctx.deployment.feishu
   if (!resolved) throw new Error('The Feishu Source has no working bot CLI')
   return resolved
 }
-async function receive(ctx: SourceContext, trigger: Trigger, config = enabled(ctx), live = false, routing?: SharedFeishuRouting): Promise<void> {
+type DeliveryRejection = 'project_allowlist' | 'shared_allowlist'
+async function receive(ctx: SourceContext, trigger: Trigger, config = enabled(ctx), live = false, routing?: SharedFeishuRouting): Promise<DeliveryRejection | void> {
   if (!config) return
-  if (routing && trigger.meta.chatId === routing.config.chatId) {
-    if (!trigger.human || !ctx.allowedUser(trigger.actor.id) || !routing.owns(ctx.deployment.repository, routing.config.chatId, String(trigger.meta.messageId))) return
+  if (routing && trigger.meta.chatId === routing.group.chatId) {
+    const repository = ctx.deployment.repository
+    const project = routing.config.projects.find(p => p.repository.toLowerCase() === repository.toLowerCase())
+    if (!trigger.human || !allowedAt(project, trigger.actor.id, Date.parse(trigger.at))
+      || !routing.owns(repository, routing.group.chatId, String(trigger.meta.messageId))) return 'shared_allowlist'
+    if (!ctx.allowedUser(trigger.actor.id)) return 'project_allowlist'
   } else if (!projectChatAllowed(config, trigger.meta.chatId, trigger.meta.direct)) return
+  else if (routing) {
+    const since = routing.dedicated(ctx.deployment.repository)?.since
+    if (since && Date.parse(trigger.at) < Date.parse(since)) return
+  }
   const chatId = String(trigger.meta.chatId ?? '')
   if (live && chatId) {
     const chats = ctx.state.get(KV.feishu.chats) ?? {}
@@ -135,16 +144,20 @@ async function deliverShared(ctx: SourceContext, routing: SharedFeishuRouting, s
   await ctx.ready
   if (!available(ctx)) return
   const repository = ctx.deployment.repository
-  if (!routing.config.projects.some(p => p.repository.toLowerCase() === repository.toLowerCase())) return
   while (!signal.aborted) {
     try {
       if (enabled(ctx)) {
+        routing.confirmLoaded(repository, !satellite)
         for (const trigger of routing.pending(repository)) {
-          if (signal.aborted || !enabled(ctx)) break
-          await receive(ctx, trigger, enabled(ctx), false, routing)
-          routing.ack(repository, trigger.id)
+          const config = enabled(ctx)
+          if (signal.aborted || !config) break
+          const rejection = await receive(ctx, trigger, config, false, routing)
+          routing.ack(repository, trigger.id, rejection || undefined)
         }
-        if (satellite) ctx.report('feishu', { state: 'ready', detail: 'Receiving this project\'s shared Feishu topics' })
+        if (satellite) {
+          const member = routing.config.projects.some(p => p.repository.toLowerCase() === repository.toLowerCase())
+          ctx.report('feishu', member || routing.dedicated(repository)?.chatId ? { state: 'ready', detail: 'Receiving configured project chats' } : health('paused', 'feishuIngressOff'))
+        }
       } else if (satellite) ctx.report('feishu', health('paused', 'sourceOff'))
     } catch (error) {
       if (!signal.aborted) ctx.report('feishu', { state: 'error', detail: String(error) })
@@ -208,13 +221,13 @@ async function consume(ctx: SourceContext, signal: AbortSignal, routing?: Shared
     chain = chain.then(async () => {
       if (line.length > 1_048_576) throw new Error('Feishu event exceeds 1 MiB')
       const event = JSON.parse(line)
-      const config = enabled(ctx)
+      const config = enabled(ctx, routing)
       if (!config) return
-      const shared = routing && event?.chat_id === routing.config.chatId && event?.chat_type === 'group'
+      const shared = routing && event?.chat_id === routing.group.chatId && event?.chat_type === 'group'
       if (!shared && !projectChatAllowed(config, event?.chat_id, event?.chat_type === 'p2p')) return
       const trigger = feishuTrigger(event, bot(ctx).botId, bot(ctx).appId)
       if (trigger && shared) await routeSharedEvent(ctx.commands.withSignal(signal), routing, trigger)
-      else if (trigger) await receive(ctx, trigger, config, true)
+      else if (trigger) await receive(ctx, trigger, config, true, routing)
     }).catch(error => { ctx.report('feishu', { state: 'error', detail: String(error) }) })
   })
   try {
@@ -230,8 +243,8 @@ async function consume(ctx: SourceContext, signal: AbortSignal, routing?: Shared
 export async function routeSharedEvent(commands: Commands, routing: SharedFeishuRouting, trigger: Trigger): Promise<void> {
   routing.route(trigger)
   const { chatId, rootId, parentId } = trigger.meta
-  if (!trigger.human || chatId !== routing.config.chatId || rootId || parentId || Date.parse(trigger.at) < Date.parse(routing.config.since)
-    || !routing.config.projects.some(project => project.allowedUsers.includes(trigger.actor.id))) return
+  if (!trigger.human || chatId !== routing.group.chatId || rootId || parentId || Date.parse(trigger.at) < Date.parse(routing.group.since)
+    || !routing.config.projects.some(project => allowedAt(project, trigger.actor.id, Date.parse(trigger.at)))) return
   const ref = feishuRef(trigger)
   if (!ref) return
   const threadId = trigger.meta.threadId || routing.deferredThread(ref.chatId, ref.messageId)
@@ -266,40 +279,45 @@ async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<v
     await delay(60_000, undefined, { signal }).catch(() => {})
   }
 }
-async function backfillLoop(ctx: SourceContext, signal: AbortSignal, routing?: SharedFeishuRouting, sharedTopicsOnly = false): Promise<void> {
+async function backfillLoop(ctx: SourceContext, signal: AbortSignal, routing?: SharedFeishuRouting, satellite = false): Promise<void> {
   await ctx.ready
   if (!available(ctx)) { ctx.report('history', health('paused', 'feishuBotMissing')); return }
   while (!signal.aborted) {
-    const config = enabled(ctx)
-    if (!config) {
-      ctx.report('history', health('paused', 'sourceOff'))
-      await delay(60_000, undefined, { signal }).catch(() => {})
-      continue
-    }
-    const seen = ctx.state.get(KV.feishu.chats) ?? {}
-    const known = Object.entries(seen).filter(([, direct]) => direct && config.directMessages)
-    const chats = { ...Object.fromEntries(config.chats.map(chat => [chat.chatId, false])), ...Object.fromEntries(known) }
-    if (routing) chats[routing.config.chatId] = false
-    const errors: string[] = []
-    const tally = { skipped: 0 }
-    for (const [chatId, direct] of sharedTopicsOnly ? [] : Object.entries(chats)) {
-      if (signal.aborted) break
-      const shared = routing && chatId === routing.config.chatId
-      if (!shared && !projectChatAllowed(enabled(ctx), chatId, direct)) continue
-      const started = new Date().toISOString()
-      const cursorKey = KV.feishu.history(chatId)
-      const since = ctx.state.get(cursorKey) ?? (shared ? routing.config.since : undefined)
-      if (since === undefined) { ctx.state.set(cursorKey, started); continue }
-      try {
-        errors.push(...await backfillChat(ctx, chatId, direct, since, started, signal, tally, routing))
-        if (!signal.aborted) ctx.state.set(cursorKey, cursorAt(started))
-      } catch (error) { if (!signal.aborted) errors.push(`${chatId}: ${String(error)}`) }
-    }
-    await pollThreads(ctx, signal, tally, routing, sharedTopicsOnly)
-    const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
-    if (!signal.aborted) ctx.report('history', errors.length
-      ? { state: 'error', detail: errors.join('\n') }
-      : { state: 'ready', detail: sharedTopicsOnly ? 'Shared Feishu topics recovered' : `Configured groups and known direct chats recovered${skipped}`, at: new Date().toISOString() })
+    try {
+      const config = enabled(ctx, routing)
+      if (!config) {
+        ctx.report('history', health('paused', 'sourceOff'))
+        await delay(60_000, undefined, { signal }).catch(() => {})
+        continue
+      }
+      const seen = ctx.state.get(KV.feishu.chats) ?? {}
+      const known = Object.entries(seen).filter(([, direct]) => direct && config.directMessages)
+      const chats = { ...Object.fromEntries(config.chats.map(chat => [chat.chatId, false])), ...Object.fromEntries(known) }
+      if (routing && !satellite) chats[routing.group.chatId] = false
+      const binding = routing?.dedicated(ctx.deployment.repository)
+      const sharedTopicsOnly = satellite && !binding?.chatId
+      const errors: string[] = []
+      const tally = { skipped: 0 }
+      for (const [chatId, direct] of sharedTopicsOnly ? [] : Object.entries(chats)) {
+        if (signal.aborted) break
+        const shared = routing && chatId === routing.group.chatId
+        if (!shared && !projectChatAllowed(enabled(ctx, routing), chatId, direct)) continue
+        const started = new Date().toISOString()
+        const cursorKey = KV.feishu.history(chatId)
+        let since = ctx.state.get(cursorKey) ?? (shared ? routing.group.since : undefined)
+        if (binding?.chatId === chatId && binding.since && (!since || Date.parse(since) < Date.parse(binding.since))) since = binding.since
+        if (since === undefined) { ctx.state.set(cursorKey, started); continue }
+        try {
+          errors.push(...await backfillChat(ctx, chatId, direct, since, started, signal, tally, routing))
+          if (!signal.aborted) ctx.state.set(cursorKey, cursorAt(started))
+        } catch (error) { if (!signal.aborted) errors.push(`${chatId}: ${String(error)}`) }
+      }
+      await pollThreads(ctx, signal, tally, routing, sharedTopicsOnly)
+      const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
+      if (!signal.aborted) ctx.report('history', errors.length
+        ? { state: 'error', detail: errors.join('\n') }
+        : { state: 'ready', detail: sharedTopicsOnly ? 'Shared Feishu topics recovered' : `Configured groups and known direct chats recovered${skipped}`, at: new Date().toISOString() })
+    } catch (error) { if (!signal.aborted) ctx.report('history', { state: 'error', detail: String(error) }) }
     await delay(60_000, undefined, { signal }).catch(() => {})
   }
 }
@@ -309,8 +327,8 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal, routing?: S
  */
 export async function backfillChat(ctx: SourceContext, chatId: string, direct: boolean, since: string, until: string,
   signal: AbortSignal, tally: Tally = { skipped: 0 }, routing?: SharedFeishuRouting): Promise<string[]> {
-  const shared = routing && chatId === routing.config.chatId && !direct
-  if (!shared && !projectChatAllowed(enabled(ctx), chatId, direct)) return []
+  const shared = routing && chatId === routing.group.chatId && !direct
+  if (!shared && !projectChatAllowed(enabled(ctx, routing), chatId, direct)) return []
   const commands = ctx.commands.withSignal(signal)
   const topicsKey = KV.feishu.topics(chatId)
   const topics = { ...ctx.state.get(topicsKey) }
@@ -334,7 +352,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
         const anchored = rootId ? { ...message, root_id: rootId } : message
         const trigger = feishuTrigger(historyEvent(anchored, chatId, direct), bot(ctx).botId, bot(ctx).appId)
         if (trigger && shared) await routeSharedEvent(commands, routing, trigger)
-        else if (trigger) await receive(ctx, trigger)
+        else if (trigger) await receive(ctx, trigger, enabled(ctx, routing), false, routing)
         if (message.thread_id && (!shared || routing.hasTopic(chatId, message.thread_id))
           && !(Date.parse(topics[message.thread_id] ?? '') >= Date.parse(at))) topics[message.thread_id] = at
       }
@@ -349,7 +367,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
   // group cursor (creating a thread on an old root does not create another group root) and retain a per-choice cursor.
   const scanned = new Set<string>()
   const errors: string[] = []
-  if (shared && routing.config.intentSince) {
+  if (shared && routing.group.intentSince) {
     const choiceKey = KV.feishu.choices(chatId), cursors = ctx.state.get(choiceKey) ?? {}
     const queueKey = KV.feishu.choiceQueue(chatId), waiting = ctx.state.get(queueKey) ?? []
     const choices = new Map(routing.unresolvedTopics().map(choice => [choice.rootId, choice]))
@@ -406,17 +424,17 @@ export function threadRef(ctx: SourceContext, thread: Thread): FeishuRef | undef
 export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tally?: Tally, routing?: SharedFeishuRouting,
   sharedOnly = false): Promise<void> {
   await pollEach(ctx, SOURCE, () => !!signal?.aborted, thread => pollThread(ctx, thread, signal, tally, routing),
-    thread => sharedOnly && threadRef(ctx, thread)?.chatId !== routing?.config.chatId)
+    thread => sharedOnly && threadRef(ctx, thread)?.chatId !== routing?.group.chatId)
 }
 async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally,
   routing?: SharedFeishuRouting): Promise<void> {
   const ref = threadRef(ctx, thread)
   if (!ref) throw new Error('Subscribed thread has no retained source message')
-  const config = enabled(ctx)
+  const config = enabled(ctx, routing)
   // The Source was turned off; the next round polls again.
   const direct = ctx.state.get(KV.feishu.chats)?.[ref.chatId] === true
   if (!config) return
-  const shared = routing && ref.chatId === routing.config.chatId
+  const shared = routing && ref.chatId === routing.group.chatId
   if (shared) {
     if (!routing.owns(ctx.deployment.repository, ref.chatId, ref.messageId)) return
     ref.sharedRoot = thread.ref.id.slice(thread.ref.id.indexOf(':') + 1)
@@ -453,7 +471,7 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
       // Ignore messages older than the thread subscription on initial poll.
       if (!trigger || (!initialized && Date.parse(trigger.at) < since)) continue
       if (shared) routing.route(trigger)
-      else await receive(ctx, trigger)
+      else await receive(ctx, trigger, enabled(ctx, routing), false, routing)
     }
     result.messages.forEach(message => known.add(message.message_id))
     ctx.state.set(checkpoint, [...known])

@@ -18,19 +18,39 @@ interface Paged { offset?: number; limit?: number }
 type Delivery = 'injected' | 'pending'
 
 export interface ProjectChat { chatId: string; chatName: string }
-export interface Project extends ProjectChat {
+export interface ProjectUser { id: string; name?: string }
+export interface SharedProjectProfile {
+  chatId: string
+  description: string
+  signals: string[]
+  allowedUsers: string[]
+}
+export interface Project {
   repository: string
   repositoryId: string
+  chatId: string | null
+  chatName: string | null
+  routingRevision?: string
+  reservedChat?: ProjectChat
+  availableUsers?: ProjectUser[]
+  shared?: (SharedProjectProfile & { effectiveUsers: string[]; status?: 'active' | 'pending' | 'blocked'; reason?: string }) | null
   runtime?: { status: 'online' | 'offline' | 'starting' | 'failed'; port: number | null; primary: boolean; paused: boolean | null; error?: string }
 }
 export interface ProjectOperation { id: string; repository: string; status: 'running' | 'succeeded' | 'failed'; error?: string }
+export interface ProjectReceipt {
+  messageId: string
+  status: 'pending' | 'processed' | 'rejected'
+  rejection: 'shared_allowlist' | 'project_allowlist' | null
+  text: string | null
+  ticketId: string | null
+}
 export interface ProjectList {
   mode?: 'parallel'
   current: string | null
   projects: Project[]
   operation: ProjectOperation | null
   globalWorkers?: { limit: number; running: number; queued: number }
-  sharedFeishu?: ProjectChat & { repositories: string[] }
+  sharedFeishu?: ProjectChat & { repositories: string[]; allowedUsers?: ProjectUser[] }
 }
 export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   github: ['repository', 'cli'], feishu: ['cli', 'chats', 'directMessages', 'otherChats'],
@@ -39,7 +59,9 @@ export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> 
 export interface Api {
   'GET projects': { response: ProjectList }
   'GET projects/chats': { response: { chats: ProjectChat[] } }
+  'GET projects/:id/receipts': { response: { receipts: ProjectReceipt[] } }
   'POST projects/register': { body: { repository: string; chatId: string }; response: { project: Project } }
+  'POST projects/configure': { body: { repository: string; chatId: string | null; shared: SharedProjectProfile | null; revision: string | null }; response: { project: Project } }
   'POST projects/switch': { body: { repository: string }; response: { operation: ProjectOperation } }
   'POST projects/enable': { body: { repository: string }; response: { operation: ProjectOperation } }
   'GET sessions/:id/history': { query?: { before?: number }; response: {

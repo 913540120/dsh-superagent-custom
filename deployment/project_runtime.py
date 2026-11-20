@@ -102,6 +102,10 @@ def prepare(project, port, primary):
     check_group_history(state, project["chatId"], slug)
     if never_bound(project_settings(state)):
         adopt_unused_source(state, switch.ORIGINAL, (project["chatId"], project["chatName"], switch.LARK))
-    check_pair(project_settings(state), project["chatId"], switch.LARK)
+    settings = project_settings(state)
+    # After a shared-only project gains a dedicated group, its original settings
+    # still have no group. The managed runtime obtains the active group from the registry.
+    native_chats = settings["sources"]["feishu"]["config"].get("chats", [])
+    check_pair(settings, None if project.get("managedRouting") and not native_chats else project["chatId"], switch.LARK)
     install_instance(INSTANCES / repo_id, state, port)
     return state
