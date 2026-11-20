@@ -53,6 +53,7 @@ export function feishuResource(resource: string) {
   }
   return { triggerId: match[1]!, section: match[2]!, cursor: match[3] ? decodeURIComponent(match[3]) : undefined }
 }
+export class DeletedFeishuSource extends Error {}
 /** Reads native message relationships from Feishu; shortcut-rendered messages may omit their root or parent. */
 export async function sourceOf(commands: Commands, ref: FeishuRef) {
   const id = messageId.parse(ref.messageId)
@@ -61,8 +62,9 @@ export async function sourceOf(commands: Commands, ref: FeishuRef) {
   const listed = await commands.lark(['api', 'GET', '/open-apis/im/v1/messages/mget', '--params', params])
   const sourceResult = z.object({ items: z.array(sourceSchema) }).parse(listed)
   const source = sourceResult.items.find(message => message.message_id === id)
-  if (!source || source.deleted) throw new Error('The source Feishu message is unavailable or deleted; retained trigger text is still readable')
+  if (!source) throw new Error('The source Feishu message is unavailable; retained trigger text is still readable')
   if (source.chat_id !== ref.chatId) throw new Error('Feishu source chat does not match the accepted trigger')
+  if (source.deleted) throw new DeletedFeishuSource('The source Feishu message is deleted; retained trigger text is still readable')
   if (ref.sharedRoot && source.message_id !== ref.sharedRoot && source.root_id && source.root_id !== ref.sharedRoot)
     throw new Error('Feishu source does not belong to the bound topic')
   return source

@@ -2,10 +2,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { FeishuBotSchema } from '../deployment.ts'
+import { RoleModelSchema } from '../policy.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
 import { feishuThreadContext } from './feishu-read.ts'
 import { projectChatAllowed } from './feishu-project.ts'
 import { SharedFeishuRouting } from './feishu-routing.ts'
+import { createProjectIntentAdvisor } from './feishu-project-intent.ts'
 import { refreshChatNames, runFeishu } from './feishu-loops.ts'
 import { SOURCE, feishuTriggerId } from './feishu-trigger.ts'
 import { sourceContext, type SourceContext } from './host.ts'
@@ -131,7 +133,7 @@ export const feishuKind: SourceKind<FeishuConfig> = {
 export const feishuSettings = (sources: SourceRegistry): FeishuConfig => sources.instance<FeishuConfig>(SOURCE)?.config ?? FeishuConfigSchema.parse({})
 
 export const name = 'dsh-superagent-feishu'
-export const inject = ['orchestrator']
+export const inject = ['orchestrator', 'llm', 'agentDefaultModel']
 /** Binds shared-group channel, admission and context checks to this project's durable topic ownership. */
 export function routedFeishuKind(routing: SharedFeishuRouting, repository: () => string): SourceKind<FeishuConfig> {
   const shared = (chatId: unknown) => chatId === routing.config.chatId
@@ -157,7 +159,11 @@ export function apply(ctx: Context): void {
     try { unregister = runtime.sources.register(kind) } catch (error) { routing?.close(); throw error }
     source = sourceContext(runtime, kind)
     const controller = new AbortController()
-    const running = runFeishu(source, controller.signal, routing)
+    const advisor = routing?.config.intentSince && process.env.DSH_SUPERAGENT_FEISHU_INGRESS !== 'off'
+      ? createProjectIntentAdvisor(ctx.llm, () => source!.evaluationModel()
+        ?? RoleModelSchema.parse(ctx.get('agentDefaultModel', true).currentSelection()))
+      : undefined
+    const running = runFeishu(source, controller.signal, routing, advisor)
     return async () => {
       controller.abort()
       try { await running } finally {

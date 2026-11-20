@@ -5,7 +5,7 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads, routedFeishuKind } from '../src/sources/feishu.ts'
 import { SharedFeishuRouting } from '../src/sources/feishu-routing.ts'
-import { refreshChatNames, routeSharedEvent, runFeishu } from '../src/sources/feishu-loops.ts'
+import { advanceSharedIntents, refreshChatNames, routeSharedEvent, runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
@@ -25,6 +25,74 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const MEMBER = 'ou_alice'
+it('routes an unnamed task, asks once in its own topic and recovers an unmentioned choice after the group cursor advanced', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-choices-'))
+  const chat = 'oc_shared', at = '2026-11-10T11:00:00Z', signal = new AbortController().signal
+  const route = new SharedFeishuRouting(join(dir, 'route.sqlite'), { chatId: chat, since: at, intentSince: at, projects: [
+    { repository: 'acme/widgets', allowedUsers: [MEMBER], intent: { description: '棋子与羁绊', signals: ['羁绊'] } },
+    { repository: 'acme/other', allowedUsers: [MEMBER], intent: { description: 'Python 身份凭据', signals: ['身份凭据'] } },
+  ] })
+  const root = (id: string, text: string) => feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: id, content: text,
+    sender_type: 'user', sender_id: MEMBER, create_time: at, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+  const clear = root('om_clear', '请查一下本赛季的羁绊'), ambiguous = root('om_unknown', '请核验权限分组的默认规则')
+  const reads = vi.spyOn(h.commands, 'lark')
+  vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+  try {
+    await routeSharedEvent(h.commands, route, clear)
+    await routeSharedEvent(h.commands, route, ambiguous)
+    const advisor = vi.fn(async () => '')
+    reads.mockResolvedValueOnce({ message_id: 'om_bot_reply' })
+    await advanceSharedIntents(h, route, signal, advisor)
+    expect(route.pending('acme/widgets').map(item => item.id)).toEqual([clear.id])
+    expect(route.pending('acme/other')).toEqual([])
+    const args = reads.mock.calls[0]![0]
+    expect(args).toEqual(['im', '+messages-reply', '--message-id', 'om_unknown', '--text', expect.stringContaining('acme/widgets、acme/other'),
+      '--reply-in-thread', '--idempotency-key', expect.any(String)])
+    await routeSharedEvent(h.commands, route, ambiguous)
+    await advanceSharedIntents(h, route, signal, advisor)
+    expect(reads).toHaveBeenCalledTimes(1)
+
+    const thread = 'omt_confirmed'
+    const historic = (message_id: string, text: string) => ({ message_id, thread_id: thread, chat_id: chat, create_time: '2026-11-10T11:01:00Z',
+      sender: { id: MEMBER, sender_type: 'user' }, body: { content: JSON.stringify({ text }) } })
+    reads.mockResolvedValueOnce({ items: [] })
+      .mockResolvedValueOnce({ items: [{ message_id: 'om_unknown', chat_id: chat, thread_id: thread }] })
+      .mockResolvedValueOnce({ items: [historic('om_choose', 'other'), historic('om_followup', '继续刚才的事情')] })
+    await backfillChat(h, chat, false, '2026-11-10T12:00:00Z', '2026-11-10T13:00:00Z', signal, undefined, route)
+    expect(JSON.parse(reads.mock.calls.at(-1)![0].at(-1)!)).toMatchObject({ container_id: thread, start_time: String(Date.parse(at) / 1000) })
+    expect(route.pending('acme/other').map(trigger => [trigger.id, trigger.ticketTopicRoot])).toEqual([
+      [ambiguous.id, ambiguous.id], [feishuTriggerId('om_followup'), ambiguous.id],
+    ])
+    expect(advisor).toHaveBeenCalledTimes(1)
+    expect(route.pendingQuestions()).toHaveLength(0)
+  } finally { route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+it('recovers a bot question sent before an ingress restart without sending it twice after platform deduplication expires', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-ask-retry-'))
+  const chat = 'oc_shared', since = '2026-01-01T00:00:00Z', signal = new AbortController().signal, path = join(dir, 'route.sqlite')
+  const manifest = { chatId: chat, since, intentSince: since, projects: [{ repository: 'acme/widgets', allowedUsers: [MEMBER] }] }
+  let route = new SharedFeishuRouting(path, manifest)
+  const reads = vi.spyOn(h.commands, 'lark')
+  vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+  try {
+    const root = feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: 'om_pending', content: '请检查文档',
+      create_time: since, sender_type: 'user', sender_id: MEMBER, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    route.route(root)
+    route.resolveIntent('om_pending', null)
+    expect(route.beginQuestion('om_pending')).toBe('first')
+    route.close()
+    route = new SharedFeishuRouting(path, manifest)
+    const thread = 'omt_pending'
+    reads.mockResolvedValueOnce({ items: [{ chat_id: chat, message_id: 'om_pending', thread_id: thread }] })
+      .mockResolvedValueOnce({ thread_id: thread, has_more: false, messages: [{ chat_id: chat, message_id: 'om_asked',
+        thread_id: thread, msg_type: 'text', create_time: since, sender: { id: 'ou_bot', sender_type: 'app' },
+        content: '这项任务要交给哪个项目？请在本话题回复一个仓库名。可选项目有 acme/widgets。' }] })
+    await advanceSharedIntents(h, route, signal)
+    expect(reads.mock.calls.some(([args]) => args.includes('+messages-reply'))).toBe(false)
+    expect(route.pendingQuestions()).toEqual([])
+    expect(route.unresolvedTopics()[0]?.threadId).toBe(thread)
+  } finally { route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
 it('recovers the native root when an addressed reply naming another repository arrives before a thread-only root', async () => {
   const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-native-'))
   const chat = 'oc_shared', thread = 'omt_first'

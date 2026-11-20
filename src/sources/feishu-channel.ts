@@ -1,6 +1,6 @@
 /** Feishu outbound channel: posts threaded bot replies and constructs chat deep links. */
 import type { OutboundMessage } from '../core/index.ts'
-import { CliError } from '../infra/commands.ts'
+import { CliError, type Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
 import type { ChannelLink, ChannelLinks } from './kind.ts'
@@ -19,14 +19,21 @@ const gone = (error: unknown): boolean => error instanceof CliError && error.cod
 export async function sendFeishu(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const messageId = message.channel.address.messageId
   if (!messageId) throw new Error('Missing Feishu reply target')
-  const text = checkedImText(message.text)
-  const reply = ['im', '+messages-reply', '--message-id', messageId, '--markdown', text, '--reply-in-thread', '--idempotency-key', message.id]
-  try { await host.commands.lark(reply) }
+  return (await replyInFeishuThread(host.commands, messageId, message.text, message.id)).state
+}
+/** The native reply identifiers allow a pending project choice to be found again after restarting ingress. */
+export async function replyInFeishuThread(commands: Commands, target: string, text: string, key: string, format: '--markdown' | '--text' = '--markdown'):
+Promise<{ state: 'sent'; messageId?: string; threadId?: string } | { state: 'gone' }> {
+  const reply = ['im', '+messages-reply', '--message-id', target, format, checkedImText(text), '--reply-in-thread', '--idempotency-key', key]
+  try {
+    const result = await commands.lark<{ message_id?: string; thread_id?: string } | null>(reply)
+    return { state: 'sent', ...(result?.message_id ? { messageId: result.message_id } : {}),
+      ...(result?.thread_id ? { threadId: result.thread_id } : {}) }
+  }
   catch (error) {
-    if (gone(error)) return 'gone'
+    if (gone(error)) return { state: 'gone' }
     throw error
   }
-  return 'sent'
 }
 /** Fallback chat link on the bot's brand; the message's own deep link on its Trigger is preferred when available. */
 export const feishuLink = (address: Record<string, string>, links: ChannelLinks): ChannelLink => ({
