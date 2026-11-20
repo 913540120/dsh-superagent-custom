@@ -91,8 +91,11 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 
 ## How a Ticket ends
 
-- **Ready without a pull request:** a `ready` Report ends the Ticket as completed.
-- **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
+- **Completed work.** A `ready` Report completes a Ticket that follows no pull request. A verified read-only answer fulfils a request for information, including an investigation that finds no defect. The worker can answer the current human Trigger and complete the Ticket in the same Report.
+- **Abandoned work.** A withdrawn or superseded request can end as `dropped`. A worker explaining that outcome to the requester includes a `drop_reason`. A later human message on the Ticket's Threads can resume it.
+
+When a Report includes Git evidence, the host reads the current HEAD from the Ticket's worktree. For a named file it also reads the last commit that changed that path in the history of that HEAD. A later commit to another file makes these two revisions differ.
+
 ### Pull requests
 
 A Ticket follows the pull request it started from once its Executor reports it. It also follows each pull request opened from its branch once reported by the Executor or found by the GitHub Source. Reopened pull requests are followed again.

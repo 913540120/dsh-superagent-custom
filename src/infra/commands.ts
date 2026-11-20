@@ -1,9 +1,11 @@
 /** Subprocess wrapper for running gh, lark-cli, and git commands under the deployment's configured accounts. */
 import { execFile } from 'node:child_process'
-import { basename } from 'node:path'
+import { lstat, stat } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
+import type { GitReportEvidence } from '../core/model.ts'
 
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
@@ -112,4 +114,40 @@ export class Commands {
   }
   /** Runs `git` on PATH using the agent's isolated git environment and credential helper. */
   async git(args: string[], cwd: string): Promise<string> { return this.run('git', args, cwd) }
+}
+
+/** Resolves a report's revision and optional file history against a single immutable commit in this ticket's worktree. */
+export async function readGitEvidence(commands: Pick<Commands, 'git'>, directory: string | undefined, file?: string): Promise<GitReportEvidence> {
+  if (!directory) throw new Error('Git evidence needs the ticket execution directory')
+  if (file !== undefined && (/[\p{Cc}\\]/u.test(file) || /^[a-z]:/i.test(file)
+    || file.split('/').some(part => !part || part === '.' || part === '..'))) {
+    throw new Error('Use a repository-relative Git file path with forward slashes')
+  }
+  const git = async (...args: string[]) => (await commands.git(args, directory)).trimEnd()
+  const withoutHead: GitReportEvidence = { head: null, ...(file !== undefined && { file: { path: file, lastCommit: null } }) }
+  // A plain directory is also a valid workspace. Never discover a different checkout in its parent.
+  if (!(await stat(directory)).isDirectory()) throw new Error('The ticket execution path must be a directory')
+  try { await lstat(join(directory, '.git')) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return withoutHead
+    throw error
+  }
+  const commit = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/, 'Expected a complete Git commit ID')
+  let head: string
+  try { head = commit.parse(await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}')) } catch (error) {
+    if (!(error instanceof CliError && error.exitCode === 1)) throw error
+    // An unborn branch has a symbolic HEAD naming an absent ref. Other failures still invalidate the evidence.
+    const branch = await git('symbolic-ref', 'HEAD')
+    try { await git('show-ref', '--verify', '--quiet', branch) } catch (refError) {
+      if (refError instanceof CliError && refError.exitCode === 1) return withoutHead
+      throw refError
+    }
+    throw error
+  }
+  if (file === undefined) return { head }
+  // A path-filtered log alone can also return a directory's history, or the deletion of a missing file.
+  const entry = await git('--literal-pathspecs', 'ls-tree', '-z', head, '--', file)
+  if (!entry) return { head, file: { path: file, lastCommit: null } }
+  if (!/^\d+ blob /.test(entry)) throw new Error('Git file evidence requires a file, not a directory or submodule')
+  const lastCommit = commit.parse(await git('--literal-pathspecs', 'log', '-1', '--format=%H', head, '--', file))
+  return { head, file: { path: file, lastCommit } }
 }

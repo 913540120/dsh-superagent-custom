@@ -1,6 +1,7 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { readGitEvidence } from '../../infra/commands.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
@@ -73,24 +74,44 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
+      description: 'Report ready for a fulfilled request, including a verified read-only answer. Use progress while work remains, blocked for a human prerequisite, failed for a failure, and dropped for abandoned work.',
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
+        git_evidence: z.object({
+          file: z.string().min(1).max(4096).optional().describe('Exact repository-relative path to the tracked file you inspected.'),
+        }).strict().optional().describe('For worktree or file revision evidence, let the host attach the verified Git HEAD and optional last commit touching this file. Leave these hashes out of the prose summary.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
+        drop_reason: z.string().trim().min(1).max(1000).optional().describe('For dropped only. When replying about abandoned work, say why its requested deliverable was abandoned.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        if (args.state === 'dropped' && args.reply_to_trigger_id && !args.drop_reason) {
+          throw new Error('If the verified answer fulfills the request, report ready. To explain why work was abandoned, report dropped with drop_reason.')
+        }
+        if (args.drop_reason && args.state !== 'dropped') throw new Error('drop_reason belongs to a dropped report')
+        const assignmentId = current.assignments.at(-1)?.id
+        const evidence = args.git_evidence
+          ? await readGitEvidence(host.github.commands.withSignal(signal), current.execution?.directory, args.git_evidence.file)
+          : undefined
+        const lines = [args.summary]
+        if (args.drop_reason) lines.push('Drop reason: ' + args.drop_reason)
+        if (evidence) lines.push('Git HEAD: ' + (evidence.head ?? 'no commit at this worktree'))
+        if (evidence?.file) lines.push(`File last commit (${evidence.file.path}): ${evidence.file.lastCommit ?? 'no committed file at this HEAD'}`)
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
+          if (evidence && host.store.tickets.get(ticketId)?.assignments.at(-1)?.id !== assignmentId) {
+            throw new Error('The assignment changed while reading Git evidence. Submit a fresh report on the current assignment.')
+          }
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+          const report = { state: args.state, summary: lines.join('\n'), ...(evidence && { gitEvidence: evidence }),
+            ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)

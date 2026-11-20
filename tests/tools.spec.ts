@@ -1,5 +1,8 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -8,6 +11,7 @@ import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { gitEnv } from './fixtures/git.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -15,6 +19,92 @@ afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
+
+const runCommand = Commands.prototype.run
+function useRealTicketGit(cwd: string) {
+  const env = gitEnv({ GIT_CONFIG_GLOBAL: join(h.directory, 'test.gitconfig'), GIT_CONFIG_NOSYSTEM: '1' })
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args],
+    { cwd, env, encoding: 'utf8' }).trim()
+  git('init', '--quiet', '--template=')
+  const commands = new Commands(() => h.runtime.deployment, env, new AbortController().signal)
+  vi.mocked(Commands.prototype.git).mockImplementation(async (args, directory) => {
+    expect(directory).toBe(cwd)
+    return runCommand.call(commands, 'git', args, directory)
+  })
+  return git
+}
+
+it('completes a verified README answer and shows both Git revisions from the ticket worktree', async () => {
+  const { ticket, sessionId, trigger } = await h.acceptedTicket(feishu('1', '@bot What is the first line of README.md?'))
+  const cwd = ticket.execution!.directory
+  const git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# SDK\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Add SDK README')
+  const lastCommit = git('rev-parse', 'HEAD')
+  mkdirSync(join(cwd, 'docs'))
+  writeFileSync(join(cwd, 'docs', 'index.md'), 'Index\n')
+  git('add', 'docs')
+  git('commit', '--quiet', '-m', 'Add docs directory')
+  const head = git('rev-parse', 'HEAD')
+  expect(lastCommit).not.toBe(head)
+
+  const report = { state: 'ready', summary: 'The first line of README.md is # SDK.', reply_to_trigger_id: trigger.id }
+  await expect(h.runTool(sessionId, 'orchestrator_report', { ...report, state: 'dropped' })).rejects.toThrow(/ready/i)
+  for (const file of ['docs', '../README.md']) {
+    await expect(h.runTool(sessionId, 'orchestrator_report', { ...report, git_evidence: { file } })).rejects.toThrow()
+  }
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toBeUndefined()
+
+  writeFileSync(join(cwd, 'draft.md'), '# Draft\n')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Found a local draft.',
+    git_evidence: { file: 'draft.md' } })
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toMatchObject({
+    gitEvidence: { head, file: { path: 'draft.md', lastCommit: null } },
+  })
+  await h.runTool(sessionId, 'orchestrator_report', { ...report, git_evidence: { file: 'README.md' } })
+  const { body } = await h.api('GET', 'tickets/' + ticket.id)
+  expect(body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [{ report: {
+    state: 'ready', gitEvidence: { head, file: { path: 'README.md', lastCommit } },
+  } }] })
+  const summary = h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report!.summary
+  expect(summary).toContain(report.summary)
+  expect(summary).toContain('Git HEAD: ' + head)
+  expect(summary).toContain('File last commit (README.md): ' + lastCommit)
+}, 30_000)
+
+it('reports unavailable revisions for an untracked file in a repository without commits', async () => {
+  const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot Show local README.md'))
+  const cwd = ticket.execution!.directory
+  useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# Local SDK\n')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'The first line is # Local SDK.',
+    reply_to_trigger_id: trigger.id, git_evidence: { file: 'README.md' } })
+  expect((await h.api('GET', 'tickets/' + ticket.id)).body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [
+    { report: { gitEvidence: { head: null, file: { path: 'README.md', lastCommit: null } } } },
+  ] })
+}, 30_000)
+
+it('retains a genuine drop and completes a later read-only answer on the same ticket', async () => {
+  const root = feishu('1', '@bot Please verify the requested file.')
+  root.ticketTopicRoot = root.id
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  const reason = 'The requester withdrew the original task.'
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Request withdrawn.', drop_reason: reason,
+    reply_to_trigger_id: root.id })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended?.outcome).toBe('dropped')
+
+  const follow = feishu('2', 'Please read the first line now.', { root_id: 'om_1', mentions: [] })
+  follow.ticketTopicRoot = root.id
+  h.runtime.receive(follow)
+  await h.runtime.idle()
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'The first line is # SDK.', reply_to_trigger_id: follow.id })
+  expect(h.runtime.store.tickets.list()).toHaveLength(1)
+  expect((await h.api('GET', 'tickets/' + ticket.id)).body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [
+    { report: { state: 'dropped' } }, { report: { state: 'ready' } },
+  ] })
+})
 
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
