@@ -193,6 +193,32 @@ it('cannot substitute another ticket, an older observation, file history or a pr
   }
 }, 30_000)
 
+it('keeps the Q4-93 README answer and replaces an unsupported HEAD bullet on the first report', async () => {
+  const { ticket, sessionId, trigger } = await h.acceptedTicket(feishu('1', '@bot 【Q4-93】请查 README.md 第一行。'))
+  const cwd = ticket.execution!.directory
+  const git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# Huawei Cloud AgentArts SDK\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Add SDK README')
+  const head = git('rev-parse', 'HEAD')
+  const finding = '- README 第一行：`# Huawei Cloud AgentArts SDK`'
+  const marker = '【Q4-93】'
+  const unchecked = `- HEAD 核对：当前 \`${head}\`（短号 ${head.slice(0, 7)}，"Bump version from 0.1.10 to 0.1.11"），与上一轮完全一致，无变化；fetch 后与 origin/main 亦为 0/0 同步。`
+
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: [marker, finding, unchecked].join('\n'),
+    git_evidence: { file: 'README.md' }, reply_to_trigger_id: trigger.id })
+
+  const { body } = await h.api('GET', 'tickets/' + ticket.id)
+  expect(body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [{ report: { state: 'ready',
+    gitEvidence: { head, file: { path: 'README.md', lastCommit: head }, comparison: { status: 'unavailable' } },
+  } }] })
+  const summary = h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report!.summary
+  expect(summary).toContain(marker)
+  expect(summary).toContain(finding)
+  expect(summary).not.toMatch(/HEAD 核对|短号|Bump version|与上一轮完全一致|无变化|origin\/main|0\/0/)
+  expect(summary.match(/^Git HEAD comparison: .+$/gm)).toEqual(['Git HEAD comparison: unavailable'])
+}, 30_000)
+
 it('reports unavailable revisions for an untracked file in a repository without commits', async () => {
   const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot Show local README.md'))
   const cwd = ticket.execution!.directory

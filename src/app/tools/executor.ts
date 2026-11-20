@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { liveTicket, type Assignment, type EngineForExecutor, type GitReportEvidence, type Ticket } from '../../core/index.ts'
 import { readGitEvidence } from '../../infra/commands.ts'
-import { hasHeadHistoryClaim, IM_WORDS } from '../../infra/text.ts'
+import { hasHeadHistoryClaim, IM_WORDS, withoutWorkerHeadMetadata } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -110,7 +110,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           throw new Error('If the verified answer fulfills the request, report ready. To explain why work was abandoned, report dropped with drop_reason.')
         }
         if (args.drop_reason && args.state !== 'dropped') throw new Error('drop_reason belongs to a dropped report')
-        if (hasHeadHistoryClaim(args.summary) || (args.drop_reason && hasHeadHistoryClaim(args.drop_reason))) {
+        const summary = args.git_evidence ? withoutWorkerHeadMetadata(args.summary) : args.summary
+        if (hasHeadHistoryClaim(summary) || (args.drop_reason && hasHeadHistoryClaim(args.drop_reason))) {
           throw new Error('Remove the HEAD history claim from your prose. Keep the task findings and pass git_evidence ({} for HEAD alone). The host supplies the verified comparison.')
         }
         const assignmentId = current.assignments.at(-1)?.id
@@ -118,7 +119,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const evidence = args.git_evidence
           ? await readGitEvidence(host.github.commands.withSignal(signal), worktree.directory, args.git_evidence.file)
           : undefined
-        const lines = [args.summary]
+        const lines = summary ? [summary] : []
         if (args.drop_reason) lines.push('Drop reason: ' + args.drop_reason)
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
