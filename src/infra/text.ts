@@ -32,6 +32,7 @@ export function hasHeadHistoryClaim(text: string): boolean {
     .replace(/\b(?:HTTP[\s/]+HEAD|HEAD[\s-]+(?:request|method|handler|endpoint)s?)\b|HEAD\s*(?:请求|方法|接口)/giu, 'HTTP')
     .replace(/\b(?:git head|branch tip|(?:repository|worktree|checkout) (?:head|commit|revision))\b|(?:仓库|工作区|工作树|分支)(?:的)?(?:当前)?提交(?:号|哈希)?|检出(?:的)?(?:修订|提交)(?:号)?/giu, ' HEAD ')
   for (const clause of prose.split(/[。！？!?；;,，\n]|\.\s+/u)) {
+    if (/\bHEAD\s+comparison\s*:/iu.test(clause)) return true
     for (const subject of clause.matchAll(/(?<![\w./])HEAD\b(?![~^/])/gu)) {
       const before = clause.slice(0, subject.index), after = clause.slice(subject.index! + subject[0].length).replace(/\x60/g, '')
       const predicate = after.replace(previousCheck, ' ').replace(/n['’]t\b/giu, ' not').replace(predicatePrefix, '')

@@ -107,6 +107,7 @@ it('compares verified HEADs across assignments and prevents hand-written history
   for (const args of [
     { ...result, summary: finding + ' 说明：HEAD 自上次答复后已前进到版本号提交，但 README.md 内容未变。' },
     { state: 'ready', summary: 'HEAD has advanced since the last check.' },
+    { state: 'ready', summary: finding + '\nGit HEAD comparison: changed' },
     { state: 'ready', summary: 'The checkout revision is unchanged since the previous report.' },
     { state: 'ready', summary: 'HEAD now points to a newer commit.' },
     { state: 'ready', summary: `HEAD 从 ${fileCommit.slice(0, 7)} 更新到 ${previousHead.slice(0, 7)}。` },
