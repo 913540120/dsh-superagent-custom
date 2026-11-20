@@ -74,18 +74,18 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report ready for a fulfilled request, including a verified read-only answer. Use progress while work remains, blocked for a human prerequisite, failed for a failure, and dropped for abandoned work.',
+      description: 'Report ready for a fulfilled request, including a verified read-only answer. Use dropped for abandoned work.',
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
         git_evidence: z.object({
-          file: z.string().min(1).max(4096).optional().describe('Exact repository-relative path to the tracked file you inspected.'),
-        }).strict().optional().describe('For worktree or file revision evidence, let the host attach the verified Git HEAD and optional last commit touching this file. Leave these hashes out of the prose summary.'),
+          file: z.string().min(1).max(4096).optional().describe('Repository-relative file path.'),
+        }).strict().optional().describe('Have the host attach Git HEAD and, for a file, its last modifying commit.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
-        drop_reason: z.string().trim().min(1).max(1000).optional().describe('For dropped only. When replying about abandoned work, say why its requested deliverable was abandoned.'),
+        drop_reason: z.string().trim().min(1).max(1000).optional().describe('Why the work was abandoned. Required when dropped with a reply.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
