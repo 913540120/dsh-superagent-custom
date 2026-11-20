@@ -5,11 +5,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { key, latestAssignment, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+import { hasHeadHistoryClaim } from '../infra/text.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
@@ -709,15 +710,17 @@ export class DshExecutor implements Executor {
     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
     const text = last?.type === 'assistant/message'
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
-    const said = [text, stopped].filter(Boolean).join('\n\n')
+    const unchecked = hasHeadHistoryClaim(text)
+    const said = [unchecked ? '' : text, stopped].filter(Boolean).join('\n\n')
     this.host.store.atomic(() => {
-      const before = latestReport(current)?.summary ?? ''
-      const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+      const before = current.assignments.find(assignment => assignment.id === idle.id)?.report
+      const noReport = 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'
+      const summary = said || before?.summary || (unchecked ? noReport : '')
+      const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary,
+        ...(!said && before?.gitEvidence && { gitEvidence: before.gitEvidence }) })
       // A quiet final after orchestrator_report is not a new status or an empty handoff.
       if (said) this.relay(resultRelay(updated, 'waiting', said))
-      else if (!before.trim()) {
-        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
-      }
+      else if (!before?.summary.trim()) this.relay(resultRelay(updated, 'waiting', noReport))
     })
   }
 }

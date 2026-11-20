@@ -317,7 +317,13 @@ export interface Ticket {
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 /** Commit identifiers read by the host from the ticket worktree when it received the report. */
-export interface GitReportEvidence { head: string | null; file?: { path: string; lastCommit: string | null } }
+export interface GitReportEvidence {
+  head: string | null
+  file?: { path: string; lastCommit: string | null }
+  /** Older host-verified reports predate the explicit worktree and comparison fields. */
+  worktree?: { repository: string; directory: string }
+  comparison?: { status: 'unavailable' } | { status: 'unchanged' | 'changed'; previousHead: string }
+}
 export interface Execution { name: string; directory: string; assignment: string }
 
 /** Whether a ticket is open: it has not ended. */

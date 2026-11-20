@@ -40,7 +40,7 @@ Review changes and run relevant checks.
 A long command goes on as a background job: keep working, or end your turn, as the job's end wakes you with its result; do not poll it, and do not report ready while a job whose result you need runs. Jobs you leave running after a ready, blocked or failed report or a question, such as a server for a person to try, keep running until the assignment ends, without waking you.
 Use orchestrator_report progress for internal updates while the assignment continues; it does not pause work or notify the orchestrator.
 Answer the person's current question using its reply_to_trigger_id and a concise summary. Report ready when the verified answer fulfills a read-only request, including a negative finding. No changes or PR are needed. Use progress for an answer given while other work remains.
-For a file lookup, pass git_evidence with its repository-relative path, e.g. {"file":"README.md"}; use {} for HEAD alone. The host reports current HEAD and the file's last modifying commit, marking unavailable revisions. Leave commit IDs out of your prose.
+For a file lookup, pass git_evidence with its repository-relative path, e.g. {"file":"README.md"}. Use {} for HEAD alone. Leave revision IDs and comparisons with prior checks to the host. Report your verified task findings in summary.
 Never use reply_to_trigger_id to announce ordinary progress or a newly created unfinished PR.
 Use blocked only when implementation actually cannot proceed and a human must act, never merely because an unfinished PR exists.
 Use dropped for withdrawn, superseded or unactionable work. To explain abandonment to the requester, give drop_reason. A later message on the ticket's threads can resume it.

@@ -74,6 +74,124 @@ it('completes a verified README answer and shows both Git revisions from the tic
   expect(summary).toContain('File last commit (README.md): ' + lastCommit)
 }, 30_000)
 
+async function followUp(root: ReturnType<typeof feishu>, id: string) {
+  const trigger = feishu(id, 'Please recheck the same file.', { root_id: root.meta.messageId, mentions: [] })
+  trigger.ticketTopicRoot = root.id
+  await h.runtime.receive(trigger)
+  await h.runtime.idle()
+  return trigger
+}
+
+it('compares verified HEADs across assignments and prevents hand-written history in Q4-93 summaries', async () => {
+  const root = feishu('1', '@bot Please read the SDK README.')
+  root.ticketTopicRoot = root.id
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  const cwd = ticket.execution!.directory, git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# SDK\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Add SDK README')
+  const fileCommit = git('rev-parse', 'HEAD')
+  git('commit', '--quiet', '--allow-empty', '-m', 'Bump package version')
+  const previousHead = git('rev-parse', 'HEAD')
+  const finding = 'README.md 第一行是 # SDK。'
+  const result = { state: 'ready', summary: finding, git_evidence: { file: 'README.md' } }
+  const report = (args: Record<string, unknown>) => h.runTool(sessionId, 'orchestrator_report', args)
+  await report({ ...result, reply_to_trigger_id: root.id })
+
+  // Persist exactly the old host-evidence shape from the SDK worker's prior release.
+  const legacy = h.runtime.store.tickets.get(ticket.id)!
+  const first = legacy.assignments[0]!.report!
+  first.gitEvidence = { head: previousHead, file: { path: 'README.md', lastCommit: fileCommit } }
+  h.runtime.store.tickets.save(legacy)
+  const second = await followUp(root, '2')
+  for (const args of [
+    { ...result, summary: finding + ' 说明：HEAD 自上次答复后已前进到版本号提交，但 README.md 内容未变。' },
+    { state: 'ready', summary: 'HEAD has advanced since the last check.' },
+    { state: 'ready', summary: 'The checkout revision is unchanged since the previous report.' },
+    { state: 'ready', summary: 'HEAD now points to a newer commit.' },
+    { state: 'ready', summary: `HEAD 从 ${fileCommit.slice(0, 7)} 更新到 ${previousHead.slice(0, 7)}。` },
+  ]) {
+    await expect(report({ ...args, reply_to_trigger_id: second.id })).rejects.toThrow()
+  }
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
+  await report({ ...result, reply_to_trigger_id: second.id })
+  const repeated = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+  expect(repeated.gitEvidence).toMatchObject({ head: previousHead,
+    comparison: { status: 'unchanged', previousHead }, file: { path: 'README.md', lastCommit: fileCommit } })
+  expect(repeated.summary).toContain('Git HEAD comparison: unchanged')
+  expect(repeated.summary).not.toMatch(/前进|advanced/i)
+
+  const third = await followUp(root, '3')
+  // Going back to an older commit is a change too. A same-round observation cannot become the prior-round baseline.
+  git('switch', '--quiet', '--detach', fileCommit)
+  const ordinaryFindings = [
+    'Verified the current HEAD and the last commit touching README.md.',
+    'Changed the head of the linked list.',
+    'HEAD 的处理逻辑已变。',
+    'The HTTP HEAD request changed.',
+    'git diff HEAD showed changes.',
+    'README.md 第一行是 `# HEAD has changed`。',
+  ].join('\n')
+  await report({ state: 'progress', summary: ordinaryFindings, git_evidence: {} })
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.summary).toContain(ordinaryFindings)
+  await report({ ...result, reply_to_trigger_id: third.id })
+  const { body } = await h.api('GET', 'tickets/' + ticket.id)
+  const changed = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+  expect(body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [{}, {}, { report: {
+    state: 'ready', gitEvidence: { head: fileCommit, comparison: { status: 'changed', previousHead } }, summary: changed.summary,
+  } }] })
+  expect(changed.summary).toContain(`Git HEAD comparison: changed (${previousHead} -> ${fileCommit})`)
+  expect(changed.summary).not.toMatch(/前进|advanced|fast.forward/i)
+}, 30_000)
+
+it('cannot substitute another ticket, an older observation, file history or a prose SHA for the preceding verified HEAD', async () => {
+  const other = await h.acceptedTicket(feishu('10', '@bot Read the other project.'))
+  const otherGit = useRealTicketGit(other.ticket.execution!.directory)
+  otherGit('commit', '--quiet', '--allow-empty', '-m', 'Other project')
+  await h.runTool(other.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Checked.', git_evidence: {} })
+
+  const root = feishu('20', '@bot Read README.md in this project.')
+  root.ticketTopicRoot = root.id
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  const git = useRealTicketGit(ticket.execution!.directory)
+  git('commit', '--quiet', '--allow-empty', '-m', 'This project')
+  const head = git('rev-parse', 'HEAD'), foreign = otherGit('rev-parse', 'HEAD')
+  expect(foreign).not.toBe(head)
+  const report = { state: 'ready', summary: 'The requested inspection is complete.', git_evidence: {} }
+  await h.runTool(sessionId, 'orchestrator_report', { ...report, reply_to_trigger_id: root.id })
+  const initial = h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report!
+  expect(initial.gitEvidence).toMatchObject({ head, comparison: { status: 'unavailable' } })
+
+  const second = await followUp(root, '21')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Read README.md.', reply_to_trigger_id: second.id })
+  // A legacy summary and a file revision alone cannot identify the historical checkout, even if the SHA is valid.
+  const legacy = h.runtime.store.tickets.get(ticket.id)!
+  const prior = legacy.assignments.at(-1)!.report!
+  prior.summary = 'Git HEAD: ' + foreign
+  prior.gitEvidence = { head: null, file: { path: 'README.md', lastCommit: foreign } }
+  h.runtime.store.tickets.save(legacy)
+  const third = await followUp(root, '22')
+  await h.runTool(sessionId, 'orchestrator_report', { ...report, reply_to_trigger_id: third.id })
+  const final = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+  expect(final.gitEvidence).toMatchObject({ head, comparison: { status: 'unavailable' } })
+  expect(final.gitEvidence?.comparison).not.toHaveProperty('previousHead')
+  expect(final.summary).toContain('Git HEAD comparison: unavailable')
+  expect(final.summary).not.toMatch(/changed|advanced|前进|未变/i)
+
+  for (const [i, worktree] of [
+    { repository: 'other/project', directory: ticket.execution!.directory },
+    { repository: h.runtime.deployment.repository, directory: other.ticket.execution!.directory },
+  ].entries()) {
+    const stored = h.runtime.store.tickets.get(ticket.id)!
+    stored.assignments.at(-1)!.report!.gitEvidence = { head: foreign, worktree }
+    h.runtime.store.tickets.save(stored)
+    const next = await followUp(root, String(23 + i))
+    await h.runTool(sessionId, 'orchestrator_report', { ...report, reply_to_trigger_id: next.id })
+    expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.gitEvidence?.comparison)
+      .toEqual({ status: 'unavailable' })
+  }
+}, 30_000)
+
 it('reports unavailable revisions for an untracked file in a repository without commits', async () => {
   const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot Show local README.md'))
   const cwd = ticket.execution!.directory
@@ -82,7 +200,7 @@ it('reports unavailable revisions for an untracked file in a repository without 
   await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'The first line is # Local SDK.',
     reply_to_trigger_id: trigger.id, git_evidence: { file: 'README.md' } })
   expect((await h.api('GET', 'tickets/' + ticket.id)).body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [
-    { report: { gitEvidence: { head: null, file: { path: 'README.md', lastCommit: null } } } },
+    { report: { gitEvidence: { head: null, file: { path: 'README.md', lastCommit: null }, comparison: { status: 'unavailable' } } } },
   ] })
 }, 30_000)
 

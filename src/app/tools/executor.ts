@@ -1,8 +1,8 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { liveTicket, type Assignment, type EngineForExecutor, type GitReportEvidence, type Ticket } from '../../core/index.ts'
 import { readGitEvidence } from '../../infra/commands.ts'
-import { IM_WORDS } from '../../infra/text.ts'
+import { hasHeadHistoryClaim, IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -19,6 +19,22 @@ export interface ExecutorToolsHost {
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
   sendReplies(): Promise<void>
+}
+
+/** Only the immediately preceding assignment's final report can establish its worktree HEAD. */
+function comparePreviousHead(previous: Assignment | undefined, head: string | null,
+  worktree: NonNullable<GitReportEvidence['worktree']>): NonNullable<GitReportEvidence['comparison']> {
+  const report = previous?.report, prior = report?.gitEvidence
+  const previousHead = prior?.head
+  if (!head || previous?.state !== 'ended' || !previous.startedAt || !report || !prior || report.state === 'progress' || report.state === 'waiting'
+    || typeof previousHead !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(previousHead) || previousHead.length !== head.length) {
+    return { status: 'unavailable' }
+  }
+  // Before worktree identity was recorded, the host resolved gitEvidence in this ticket's fixed execution directory.
+  if (prior.worktree !== undefined && (prior.worktree?.directory !== worktree.directory || prior.worktree.repository !== worktree.repository)) {
+    return { status: 'unavailable' }
+  }
+  return { status: previousHead === head ? 'unchanged' : 'changed', previousHead }
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -94,19 +110,32 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           throw new Error('If the verified answer fulfills the request, report ready. To explain why work was abandoned, report dropped with drop_reason.')
         }
         if (args.drop_reason && args.state !== 'dropped') throw new Error('drop_reason belongs to a dropped report')
+        if (hasHeadHistoryClaim(args.summary) || (args.drop_reason && hasHeadHistoryClaim(args.drop_reason))) {
+          throw new Error('Remove the HEAD history claim from your prose. Keep the task findings and pass git_evidence ({} for HEAD alone). The host supplies the verified comparison.')
+        }
         const assignmentId = current.assignments.at(-1)?.id
+        const worktree = { repository: host.github.deployment.repository, directory: current.execution?.directory ?? '' }
         const evidence = args.git_evidence
-          ? await readGitEvidence(host.github.commands.withSignal(signal), current.execution?.directory, args.git_evidence.file)
+          ? await readGitEvidence(host.github.commands.withSignal(signal), worktree.directory, args.git_evidence.file)
           : undefined
         const lines = [args.summary]
         if (args.drop_reason) lines.push('Drop reason: ' + args.drop_reason)
-        if (evidence) lines.push('Git HEAD: ' + (evidence.head ?? 'no commit at this worktree'))
-        if (evidence?.file) lines.push(`File last commit (${evidence.file.path}): ${evidence.file.lastCommit ?? 'no committed file at this HEAD'}`)
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
-          if (evidence && host.store.tickets.get(ticketId)?.assignments.at(-1)?.id !== assignmentId) {
-            throw new Error('The assignment changed while reading Git evidence. Submit a fresh report on the current assignment.')
+          if (evidence) {
+            const latest = host.store.tickets.get(ticketId)
+            if (!latest || latest.assignments.at(-1)?.id !== assignmentId || latest.execution?.directory !== worktree.directory
+              || host.github.deployment.repository !== worktree.repository) {
+              throw new Error('The assignment or worktree changed while reading Git evidence. Submit a fresh report on the current assignment.')
+            }
+            const comparison = comparePreviousHead(latest.assignments.at(-2), evidence.head, worktree)
+            evidence.worktree = worktree
+            evidence.comparison = comparison
+            lines.push('Git HEAD: ' + (evidence.head ?? 'no commit at this worktree'))
+            if (evidence.file) lines.push(`File last commit (${evidence.file.path}): ${evidence.file.lastCommit ?? 'no committed file at this HEAD'}`)
+            lines.push('Git HEAD comparison: ' + (comparison.status === 'changed'
+              ? `changed (${comparison.previousHead} -> ${evidence.head})` : comparison.status))
           }
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)

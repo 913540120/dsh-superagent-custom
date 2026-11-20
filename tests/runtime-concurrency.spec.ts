@@ -261,6 +261,19 @@ describe('a worker whose work runs in the background', () => {
       () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]
   }
   const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60_000)
+  it('keeps an unverified HEAD comparison out of a waiting report and its relay', async () => {
+    const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot Check the SDK.'))
+    const text = '说明：HEAD 自上次答复后已前进到版本号提交，但 README.md 内容未变。'
+    said(sessionId, text)
+    idle(sessionId)
+    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(ticket.id)!)?.report?.state).toBe('waiting'))
+    const report = latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!.report!
+    expect(report.summary.trim()).not.toBe('')
+    expect(report.summary).not.toMatch(/HEAD 自上次答复后已前进/)
+    const relay = h.relays(h.runtime.masterId).at(-1)
+    expect(relay).toMatchObject({ kind: 'worker_report', state: 'waiting' })
+    expect(JSON.stringify(relay)).not.toContain(text)
+  })
   it('stays busy while its shell job runs, holding its slot, and reports waiting once the job ended and its turn ends', async () => {
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })

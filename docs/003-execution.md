@@ -96,6 +96,8 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 
 When a Report includes Git evidence, the host reads the current HEAD from the Ticket's worktree. For a named file it also reads the last commit that changed that path in the history of that HEAD. A later commit to another file makes these two revisions differ.
 
+For a follow-up, the host compares the current HEAD with the HEAD it recorded in the preceding Assignment's final Report for the same Ticket and worktree. Identical commit IDs mean the two checks saw the same HEAD. Different IDs establish that HEAD changed between the checks. If either check lacks a verified HEAD, the comparison is unavailable. A commit mentioned in an older summary or in a file's history cannot establish the previous HEAD.
+
 ### Pull requests
 
 A Ticket follows the pull request it started from once its Executor reports it. It also follows each pull request opened from its branch once reported by the Executor or found by the GitHub Source. Reopened pull requests are followed again.
