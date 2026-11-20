@@ -27,8 +27,9 @@ const movement = /^(?:前进|推进|倒退|后退|回退|快进|领先|落后|�
 
 const headLabel = /^(?:(?:当前|仓库|工作区|的)\s*)*(?:(?:current|repository|git)\s+)*HEAD\s*(?:核对|核验|对比|比较|检查|comparison|check)?\s*:\s*/iu
 const historyResult = /^(?:(?:与|跟|和|较|比|自|相比于?)?(?:上次|上轮|上一[轮次])(?:的)?(?:答复|报告|核验|检查|结果|记录|相比|以来|后)*\s*)?(?:仍然?|已经?|保持|完全|没有|并未|未发生|没有发生|无任何)*(?:一致|相同|不同|不一致|一样|无变化|没有变化|未变|不变|变化|变更|更新|前进)(?:了)?$|^(?:unchanged|no changes?|(?:the )?same|identical|different|changed)(?: (?:as|since|from|compared (?:to|with)) (?:the )?(?:last|previous|prior) (?:time|run|check|round|report|answer))?$/iu
-const headValue = /^(?:(?:当前|目前|为|是|current(?:ly)?|at)\s*)*(?:[a-f\d]{7,64}|unavailable|unknown|不可用|未知)(?:\s*\((?:短号|短哈希|short\b)[^\n]*?\))?\s*$/iu
+const headValue = /^(?:(?:当前|目前|为|是|current(?:ly)?|at)\s*)*(?:[a-f\d]{7,64}|unavailable|unknown|不可用|未知)$/iu
 const syncResult = /^(?:fetch 后|拉取后)\s*与\s*origin\/[\w./-]+\s*(?:亦为|为)?\s*\d+\/\d+\s*同步$/iu
+const fileQuoteLead = /(?:第一行|原文|标题|first line|heading)\s*(?:为|是|is|reads)?\s*[:：]\s*$/iu
 // Quoted commit subjects can contain commas, so remove their clearly labelled short-SHA annotation first.
 function headLineParts(line: string): { labelled: boolean; parts: string[] } {
   const plain = line.normalize('NFKC').trim().replace(/^[-*+]\s+/u, '').replace(/[\x60*]/gu, '')
@@ -38,9 +39,19 @@ function headLineParts(line: string): { labelled: boolean; parts: string[] } {
 }
 /** Structured Git evidence renders its own HEAD fields. Omit only metadata whose entire line we recognize. */
 export function withoutWorkerHeadMetadata(text: string): string {
+  let inHead = false, quotedNext = false
   return text.split(/\r?\n/u).filter(line => {
+    if (!line.trim()) return true
+    const quoted = quotedNext
+    quotedNext = fileQuoteLead.test(line)
+    if (quoted) { inHead = false; return true }
     const { labelled, parts } = headLineParts(line)
-    return !(parts.length && parts.every(part => historyResult.test(part) || (labelled && (headValue.test(part) || syncResult.test(part)))))
+    const metadata = parts.length > 0 && parts.every(part => historyResult.test(part) || (labelled && (headValue.test(part) || syncResult.test(part))))
+    if (inHead && !labelled && !metadata && parts.some(part => historyResult.test(part))) {
+      throw new Error('Separate the HEAD comparison from the task findings. The host supplies the verified comparison.')
+    }
+    inHead = labelled || (inHead && metadata)
+    return !metadata
   }).join('\n')
 }
 /** Identifies checkout history presented as a worker finding. File quotations, HTTP verbs and Git command arguments remain valid. */
@@ -52,6 +63,7 @@ export function hasHeadHistoryClaim(text: string): boolean {
     .replace(/\b(?:git head|branch tip|(?:repository|worktree|checkout) (?:head|commit|revision))\b|(?:仓库|工作区|工作树|分支)(?:的)?(?:当前)?提交(?:号|哈希)?|检出(?:的)?(?:修订|提交)(?:号)?/giu, ' HEAD ')
   let previousHeadLabel = false
   for (const line of prose.split('\n')) {
+    if (!line.trim()) continue
     const { labelled, parts } = headLineParts(line)
     if ((labelled || previousHeadLabel) && parts.some(part => historyResult.test(part))) return true
     previousHeadLabel = labelled
