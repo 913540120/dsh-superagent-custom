@@ -11,20 +11,47 @@ import * as projects from '../src/app/project-controller.ts'
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', sessionController = {}) {
+function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', sessionController = {}, port = 3082, workspaceRegistry = {}) {
   let handler: Handler = async () => {}
-  const ctx = { sessionController, webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  const ctx = { sessionController, workspaceRegistry, webServer: { host, port, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
   registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
-    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
+    const sent = Object.fromEntries(Object.entries({ host: `127.0.0.1:${port}`, 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
     const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
 }
+
+it('pages the satellite registry and opens only Workers known to that project', async () => {
+  const workerTitles = vi.fn(() => new Map([['mine', 'Current task']]))
+  const run = { store: { read: { workerTitles } }, configured: () => true, deployment: { repository: 'owner/tft' } }
+  const registry = { list: vi.fn(() => [
+    { id: 'a', path: '/a', title: 'Empty', sessionIds: [] },
+    { id: 'b', path: '/b', title: 'With Workers', sessionIds: ['manual', 'worker-mine', 'worker-foreign'] },
+  ]) }
+  vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+  try {
+    const primary = serve(run, '127.0.0.1', {}, 3082, registry)
+    expect((await primary('GET', 'project-workspaces')).status).toBe(404)
+    const satellite = serve(run, '127.0.0.1', {}, 39101, registry)
+    expect((await satellite('GET', 'project-workspaces', undefined, { 'x-orchestrator-expected-repository': 'owner/sdk' })).status).toBe(409)
+    expect(registry.list).not.toHaveBeenCalled()
+    expect((await satellite('GET', 'project-workspaces?limit=1')).body).toEqual({
+      items: [{ id: 'a', path: '/a', title: 'Empty', sessions: [] }], next_offset: 1,
+    })
+    expect((await satellite('GET', 'project-workspaces?offset=1&limit=1')).body).toEqual({
+      items: [{ id: 'b', path: '/b', title: 'With Workers', sessions: [{ ticketId: 'mine', sessionId: 'worker-mine', title: 'Current task' }] }], next_offset: null,
+    })
+    expect(workerTitles.mock.calls).toEqual([[[]], [['mine', 'foreign']]])
+    expect((await satellite('POST', 'project-workspaces')).status).toBe(404)
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '0')
+    expect((await satellite('GET', 'project-workspaces')).status).toBe(404)
+  } finally { vi.unstubAllEnvs() }
+})
 
 it('reads only the project Router and its own tickets, including earlier pages of an archived session', async () => {
   const inspected: string[] = []

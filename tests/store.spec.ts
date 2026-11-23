@@ -45,6 +45,17 @@ const ticket = (id: string, state: 'open' | 'ended', assignments: Pick<Assignmen
 const thread = (id: string, source: string, fields: Partial<Thread> = {}): Thread =>
   ({ key: `${source}:${id}`, ref: { source, id }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {}, ...fields })
 const ids = (items: { id?: string; key?: string }[]) => items.map(item => item.id ?? item.key).sort()
+it('resolves sidebar titles only for local tickets with a started Worker, including ended tickets', () => {
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  try {
+    const done = ticket('done', 'ended', [{ state: 'ended' }])
+    done.assignments[0]!.startedAt = '2026-11-22T12:00:00Z'
+    store.tickets.save({ ...done, title: 'Read the guide' })
+    store.tickets.save(ticket('queued', 'open', [{ state: 'pending' }]))
+    expect(store.read.workerTitles([]).size).toBe(0)
+    expect([...store.read.workerTitles(['foreign', 'queued', 'done'])]).toEqual([['done', 'Read the guide']])
+  } finally { store.close() }
+})
 it('reads the working sets alone, in SQLite as in memory, and follows each save', () => {
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   for (const repo of [store, new MemoryRepositories()] as Repositories[]) {

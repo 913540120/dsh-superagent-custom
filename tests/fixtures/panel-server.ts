@@ -88,6 +88,7 @@ export interface PanelServer {
   projects?: ApiResponse<'GET projects'>
   chats?: ApiResponse<'GET projects/chats'>['chats']
   projectReceipts?: Record<string, ApiResponse<'GET projects/:id/receipts'>['receipts']>
+  projectWorkspaces?: (projectId: string, offset: number) => ApiResponse<'GET project-workspaces'> | Promise<ApiResponse<'GET project-workspaces'>>
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
@@ -285,7 +286,7 @@ class Refusal { constructor(readonly status: 400 | 404 | 409 | 500, readonly bod
 const refuse = (status: Refusal['status'], error: string, more: Record<string, unknown> = {}) => new Refusal(status, { error, ...more })
 type Query<K extends keyof Api> = Api[K] extends { query?: infer Q } ? keyof NonNullable<Q> & string : never
 type Body<K extends keyof Api> = Api[K] extends { body: infer B } ? B : undefined
-interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K> }
+interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K>; projectId: string | null }
 type Answer<K extends keyof Api> = ApiResponse<K> | Refusal
 type Route<K extends keyof Api> = { query?: readonly Query<K>[]; answer: (request: Request<K>) => Answer<K> | Promise<Answer<K>> }
   & (Api[K] extends { body: unknown } ? { body: true } : { body?: never })
@@ -297,6 +298,8 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET projects': { answer: () => server.projects ?? refuse(404, 'Unavailable') },
   'GET projects/chats': { answer: () => ({ chats: server.chats ?? [] }) },
+  'GET project-workspaces': { query: ['offset', 'limit'], answer: ({ projectId, query }) =>
+    server.projectWorkspaces?.(projectId ?? '', Number(query.offset ?? 0)) ?? { items: [], next_offset: null } },
   'GET projects/:id/receipts': { answer: ({ params }) => ({ receipts: server.projectReceipts?.[params.id] ?? [] }) },
   'POST projects/register': { body: true, answer: ({ body }) => {
     const chat = server.chats?.find(item => item.chatId === body.chatId)
@@ -464,14 +467,14 @@ function match(method: string, segments: string[]) {
   }
   return undefined
 }
-async function run<K extends keyof Api>(key: K, params: Record<string, string>, query: URLSearchParams, body: unknown): Promise<Answer<K>> {
+async function run<K extends keyof Api>(key: K, params: Record<string, string>, query: URLSearchParams, body: unknown, projectId: string | null): Promise<Answer<K>> {
   const route: Route<K> = ROUTES[key]
   const read: readonly string[] = route.query ?? []
   for (const name of query.keys()) if (!read.includes(name)) server.misuse.push(`${key} with the query parameter ${name}`)
   if ((body !== undefined) !== !!route.body) server.misuse.push(`${key} ${body === undefined ? 'without' : 'with'} a body`)
   const values: Partial<Record<Query<K>, string>> = {}
   for (const name of route.query ?? []) { const value = query.get(name); if (value !== null) values[name] = value }
-  return route.answer({ params: params as RouteParams<K>, query: values, body: body as Body<K> })
+  return route.answer({ params: params as RouteParams<K>, query: values, body: body as Body<K>, projectId })
 }
 /**
  * Response wrapper that increments `server.pending` when constructed and decrements it when `.text()` is consumed.
@@ -498,7 +501,7 @@ export function usePanelServer(cleanup: () => void) {
         ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
-      const answer = await run(route.key, route.params, address.searchParams, body)
+      const answer = await run(route.key, route.params, address.searchParams, body, projectId)
       return answer instanceof Refusal ? new Reply(answer.body, answer.status) : new Reply(answer, 200)
     }))
   })

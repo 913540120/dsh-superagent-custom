@@ -31,7 +31,8 @@ function fixture(listed: string[]) {
 async function render(entry: Entry, props: Record<string, unknown>) {
   const container = document.createElement('div'); document.body.append(container)
   const root = createRoot(container)
-  await act(async () => { root.render(<entry.component {...props} />) })
+  await act(async () => { root.render(<entry.component usePanelInfo={(select: (state: object) => unknown) =>
+    select({ activePanelId: 'dsh-superagent' })} {...props} />) })
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
 }

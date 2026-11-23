@@ -9,6 +9,13 @@ const TEXT = {
   // Shared
   title: ['Superagent', 'Superagent'],
   close: ['关闭', 'Close'],
+  projectWorkspaces: ['项目工作区', 'Project workspaces'],
+  refreshWorkspaces: ['刷新工作区', 'Refresh workspaces'],
+  projectWorkspacesEmpty: ['当前项目暂无已登记的工作区。', 'This project has no registered workspaces.'],
+  workspaceNoWorkers: ['暂无工单 Worker 会话。', 'No ticket worker sessions.'],
+  workspaceOpenTicket: ['查看工单 · {title}', 'Open ticket · {title}'],
+  workspacePrevious: ['上一页', 'Previous page'],
+  workspaceNext: ['下一页', 'Next page'],
   projectReceipts: ['最近共享群派单', 'Recent shared chat deliveries'],
   projectReceiptsEmpty: ['暂无该仓库的共享群派单记录。', 'No shared chat deliveries for this repository yet.'],
   projectReceiptWaiting: ['等待项目接收', 'Waiting for the project'],

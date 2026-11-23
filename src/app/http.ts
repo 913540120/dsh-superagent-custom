@@ -32,6 +32,8 @@ import { decisionList, search, threadDetail, threadList } from './views/threads.
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import { controllerProject, controllerRequest, ProjectControllerError, projectManagementEnabled, projectReceipts } from './project-controller.ts'
 
+const satellitePort = (port: number) => Number.isInteger(port) && port >= 39100 && port <= 39999
+
 export interface HttpHost {
   readonly store: Store
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
@@ -144,6 +146,7 @@ type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
+const WorkspacesQuery = z.object({ offset, limit: limit(30, 100) })
 const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed'), offset, limit: limit(20, 1000) })
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
@@ -166,6 +169,25 @@ function routes(runtime: HttpHost, ctx: Context): Routes {
     'POST projects/configure': async ({ body }) => controllerRequest('POST projects/configure', await body(64 * 1024)),
     'POST projects/switch': async ({ body }) => controllerRequest('POST projects/switch', await body(2048)),
     'POST projects/enable': async ({ body }) => controllerRequest('POST projects/enable', await body(2048)),
+    'GET project-workspaces': ({ query }) => {
+      // The primary can hold workspaces from before project isolation. Its own sidebar already uses the native registry.
+      if (!projectManagementEnabled() || !satellitePort(ctx.webServer.port) || !runtime.configured())
+        throw new RouteError(404, 'Project workspaces require an online managed project instance')
+      const { offset, limit } = WorkspacesQuery.parse(query)
+      const registry = ctx.workspaceRegistry.list()
+      const page = registry.slice(offset, offset + limit).map(workspace => ({
+        id: workspace.id, path: workspace.path, title: workspace.title,
+        workers: workspace.sessionIds.flatMap(sessionId => {
+          const ticketId = ticketOfSession(sessionId)
+          return ticketId ? [{ ticketId, sessionId }] : []
+        }),
+      }))
+      const titles = store.read.workerTitles(page.flatMap(workspace => workspace.workers.map(worker => worker.ticketId)))
+      return { items: page.map(({ workers, ...workspace }) => ({ ...workspace, sessions: workers.flatMap(worker => {
+        const title = titles.get(worker.ticketId)
+        return title === undefined ? [] : [{ ...worker, title }]
+      }) })), next_offset: offset + limit < registry.length ? offset + limit : null }
+    },
     'GET sessions/:id/history': async ({ params, query }) => {
       const ticketId = ticketOfSession(params.id)
       if (params.id !== runtime.masterId && (!ticketId || !store.tickets.get(ticketId))) throw new RouteError(404, 'Unknown project session')
@@ -283,7 +305,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
             if (!runtime.configured() || runtime.deployment.repository !== project.repository)
               throw new ProjectControllerError(409, 'The requested project does not own this runtime.')
           } else {
-            if (!Number.isInteger(instance.port) || !(instance.primary ? instance.port === 3082 : instance.port >= 39100 && instance.port <= 39999))
+            if (!(instance.primary ? instance.port === 3082 : satellitePort(instance.port)))
               throw new ProjectControllerError(503, 'The project has an invalid runtime endpoint.')
             await forwardProject(req, res, url, instance.port, project.repository)
             return

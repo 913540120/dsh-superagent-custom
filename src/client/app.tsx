@@ -9,6 +9,7 @@ import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
 import { OverviewPage } from './overview.tsx'
 import { ProjectsPage } from './projects.tsx'
+import { WorkspaceSidebarBinding, type RegisterWorkspaceSidebar } from './project-workspaces.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
   type Tab } from './route.ts'
@@ -23,6 +24,7 @@ import { When } from './widgets.tsx'
 export interface AppProps {
   t: T; openSession: (sessionId: string) => Promise<void>
   deploymentForm: DeploymentForm
+  registerWorkspaceSidebar?: RegisterWorkspaceSidebar | undefined
 }
 
 function Glossary({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -181,7 +183,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
 }
 
 /** Root panel component managing route history and shared panel state. */
-export function App({ t, openSession, deploymentForm }: AppProps) {
+export function App({ t, openSession, deploymentForm, registerWorkspaceSidebar }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
   useEffect(() => { remember(location) }, [location])
   // Preserve the last opened settings group across navigation so the Settings tab reopens at it.
@@ -196,6 +198,7 @@ export function App({ t, openSession, deploymentForm }: AppProps) {
   const viewProject = useCallback((projectId: string | undefined, route: Route) => setLocation({ projectId, route, stack: [] }), [])
   return <PanelProvider key={location.projectId ?? 'primary'} projectId={location.projectId} viewProject={viewProject}
     t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
+    {location.projectId && registerWorkspaceSidebar && <WorkspaceSidebarBinding register={registerWorkspaceSidebar} />}
     <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
   </PanelProvider>
 }

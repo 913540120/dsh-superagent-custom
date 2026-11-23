@@ -52,6 +52,12 @@ export interface ProjectList {
   globalWorkers?: { limit: number; running: number; queued: number }
   sharedFeishu?: ProjectChat & { repositories: string[]; allowedUsers?: ProjectUser[] }
 }
+export interface ProjectWorkspace {
+  id: string
+  path: string
+  title: string
+  sessions: { ticketId: string; sessionId: string; title: string }[]
+}
 export const PROJECT_SOURCE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   github: ['repository', 'cli'], feishu: ['cli', 'chats', 'directMessages', 'otherChats'],
 }
@@ -64,6 +70,7 @@ export interface Api {
   'POST projects/configure': { body: { repository: string; chatId: string | null; shared: SharedProjectProfile | null; revision: string | null }; response: { project: Project } }
   'POST projects/switch': { body: { repository: string }; response: { operation: ProjectOperation } }
   'POST projects/enable': { body: { repository: string }; response: { operation: ProjectOperation } }
+  'GET project-workspaces': { query?: Paged; response: { items: ProjectWorkspace[]; next_offset: number | null } }
   'GET sessions/:id/history': { query?: { before?: number }; response: {
     entries: { index: number; role: string; text: string }[]; before: number | null } }
   'GET state': { response: StateView }
