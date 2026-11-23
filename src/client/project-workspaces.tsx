@@ -5,7 +5,8 @@ import type { SidebarSectionOwnerProps } from '@deepseek-ai/dsh-client-ui-sideba
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
 import { usePanel, usePanelData } from './provider.tsx'
-import { errorText, type T } from './text.ts'
+import type { T } from './text.ts'
+import { nativeSessionHref } from './native-session.tsx'
 
 type AttachSidebar = (target: HTMLDivElement | null) => void
 export type RegisterWorkspaceSidebar = (attach: AttachSidebar) => () => void
@@ -31,7 +32,7 @@ export function ProjectWorkspaceSidebar() {
 }
 
 function WorkspacePage({ offset, setOffset }: { offset: number; setOffset: (value: number) => void }) {
-  const { t, call, navigate, openSession, notify } = usePanel()
+  const { t, call, navigate, projectId } = usePanel()
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET project-workspaces', { query: { offset, limit: PAGE_SIZE } }),
     [call, offset], 15_000)
@@ -52,10 +53,10 @@ function WorkspacePage({ offset, setOffset }: { offset: number; setOffset: (valu
       </summary>
       <div className="dt-workspace-path" title={workspace.path}>{workspace.path}</div>
       {workspace.sessions.length ? <ul>{workspace.sessions.map(session => <li key={session.sessionId}>
-        <button type="button" className="dt-workspace-session" title={session.title}
-          onClick={() => { void openSession(session.sessionId).catch(failure => notify(errorText(failure))) }}>
+        <a className="dt-workspace-session" title={session.title}
+          href={nativeSessionHref(projectId!, session.sessionId, session.ticketId)}>
           <Icon name="session" size={14} /><span>{session.title}</span>
-        </button>
+        </a>
         <Button size="sm" title={t('openTicket')} aria-label={t('workspaceOpenTicket', { title: session.title })}
           icon={<Icon name="review" size={14} />} onClick={() => navigate({ page: 'execution', id: session.ticketId })} />
       </li>)}</ul> : <p>{t('workspaceNoWorkers')}</p>}

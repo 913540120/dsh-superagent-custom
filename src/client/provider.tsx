@@ -5,7 +5,6 @@ import { caller, usePoll, type ApiMessages, type Call, type SetupView, type Stat
 import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
-import { Button, Modal } from './controls.tsx'
 
 export interface PanelContext {
   t: T
@@ -58,7 +57,7 @@ export function useAction<A extends unknown[]>(action: (...args: A) => Promise<u
   return { run, busy }
 }
 
-const messages = (t: T): ApiMessages => ({
+export const messages = (t: T): ApiMessages => ({
   offline: t('offline'), notRunning: t('hostNotRunning'), serverError: status => t('serverError', { status }),
     requestFailed: status => t('requestFailed', { status }),
   setup: problem => problem.values.output ? `${setupText(t, problem)}\n${problem.values.output}` : setupText(t, problem),
@@ -74,25 +73,6 @@ function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => vo
 }
 const stay = () => {}
 const noSession = async () => {}
-/** Remote project sessions belong to another DSH host. Read their stored messages without attaching to a running agent. */
-function ProjectSession({ id, close }: { id: string; close: () => void }) {
-  const { t, call } = usePanel()
-  const [pages, setPages] = useState<number[]>([])
-  const before = pages.at(-1)
-  const page = usePoll(async () => ({ before, value: await call('GET sessions/:id/history',
-    { id, ...before === undefined ? {} : { query: { before } } }) }), [id, before, call], 30_000)
-  const data = page.data?.before === before ? page.data?.value : undefined
-  return <Modal open onClose={close} title={t('projectSession')} closeLabel={t('close')} description={id} className="dt-session-modal"
-    footer={<>
-      <Button disabled={data?.before == null} onClick={() => { if (data?.before != null) setPages(previous => [...previous, data.before!]) }}>
-        {t('sessionOlder')}</Button>
-      <Button disabled={!pages.length} onClick={() => setPages(previous => previous.slice(0, -1))}>{t('sessionNewer')}</Button>
-    </>}>
-    {page.error ? <p className="dt-error" role="alert">{page.error.message}</p> : !data ? <p>{t('loading')}</p>
-      : data.entries.length ? <ol className="dt-list">{data.entries.map(entry => <li key={entry.index} className="dt-block">
-        <strong>{entry.role}</strong><pre className="dt-event-text">{entry.text}</pre></li>)}</ol> : <p>{t('sessionEmpty')}</p>}
-  </Modal>
-}
 export function PanelProvider({ t, interval = 5000, openSession = noSession, projectId, viewProject = stay, navigate = stay, back = stay, backLabel = '', children }: {
   t: T; interval?: number; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
   backLabel?: string; projectId?: string | undefined; viewProject?: PanelContext['viewProject']
@@ -102,11 +82,6 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, pro
   const copy = useRef(t)
   copy.current = t
   const call = useMemo(() => caller(() => messages(copy.current), projectId), [projectId])
-  const [session, setSession] = useState<string>()
-  const showSession = useCallback(async (id: string) => {
-    if (projectId) setSession(id)
-    else await openSession(id)
-  }, [projectId, openSession])
   const [toast, setToast] = useState<{ text: string; id: number }>()
   const notify = useCallback((text: string) => setToast({ text, id: Date.now() }), [])
   // Poll at 1s during a restart until the server goes down and answers again, or time out after 30s if the restart completed between polls.
@@ -123,14 +98,13 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, pro
     const timer = setTimeout(() => setRestarting(undefined), 30_000)
     return () => clearTimeout(timer)
   }, [restarting])
-  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession: showSession, notify, restart, projectId, viewProject }),
-    [t, call, navigate, back, backLabel, showSession, notify, restart, projectId, viewProject])
+  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart, projectId, viewProject }),
+    [t, call, navigate, back, backLabel, openSession, notify, restart, projectId, viewProject])
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>
     <style>{STYLES}</style>
     {children}
-    {session && <ProjectSession key={session} id={session} close={() => setSession(undefined)} />}
     {toast && <Toast key={toast.id} text={toast.text} onDone={() => setToast(undefined)} />}
   </PanelState.Provider></Panel.Provider>
 }

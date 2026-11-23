@@ -31,6 +31,7 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import { controllerProject, controllerRequest, ProjectControllerError, projectManagementEnabled, projectReceipts } from './project-controller.ts'
+import { NATIVE_PREFIX, nativeProjectMount } from './native-project.ts'
 
 const satellitePort = (port: number) => Number.isInteger(port) && port >= 39100 && port <= 39999
 
@@ -281,8 +282,11 @@ function match(table: Routes, method: string, segments: string[]) {
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime, ctx)
+  const native = nativeProjectMount(ctx)
   const disposers = [
+    native.dispose,
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
+      if (req.url?.startsWith(NATIVE_PREFIX)) return native.http(req, res)
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }

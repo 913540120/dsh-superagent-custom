@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { expect, it } from 'vitest'
-import { click, field, mount, settle, text, type, usePanel } from './fixtures/panel.tsx'
+import { click, field, find, mount, settle, text, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -59,11 +59,8 @@ it('views another online project and its stored sessions without restarting or m
   expect(text()).toContain('整机 Worker 已占用 2 / 2，等待名额 1')
   await click(history[1]!)
   expect(server.requests).toContainEqual({ method: 'GET', path: 'tickets?state=ended&limit=20', projectId: '2' })
-  await click('打开主 Session')
-  expect(text()).toContain('Saved transcript of master')
+  expect(find('打开主 Session').getAttribute('href')).toBe('/orchestrator/native/2/#superagent-master=master')
   expect(server.opened).toEqual([])
-  expect(server.requests).toContainEqual({ method: 'GET', path: 'sessions/master/history', projectId: '2' })
-  await click('关闭')
   await click('项目')
   const view = [...document.querySelectorAll<HTMLButtonElement>('button')].filter(button => button.textContent === '查看项目')
   await click(view[0]!)

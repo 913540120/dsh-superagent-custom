@@ -32,6 +32,12 @@ A human follow-up still owned by an Executor is marked **Delivered to Ticket**, 
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
+### Reading a project's Worker conversation
+
+Select **Projects → View project**, expand a folder under **Project workspaces** and select the task title. This opens the original Worker in that repository’s native Harness conversation in the same tab. The sidebar then browses that project’s own workspaces. The button beside a task title opens its SuperAgent ticket. Use **Back to project panel** at the foot of the native sidebar to return.
+
+Native conversation input goes directly to the Worker. For a follow-up that should be tracked by SuperAgent and answered in Feishu, reply in the original Feishu topic.
+
 ## Connecting a repository to an existing shared Feishu chat
 
 In **Projects**, select **Register project** for a new repository or **Configure Feishu intake** on an existing one. The agent's GitHub account needs write access. For shared intake, the bot must have joined the shared chat shown in the form.

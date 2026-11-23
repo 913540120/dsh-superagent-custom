@@ -3,7 +3,7 @@ import { act } from 'react'
 import { expect, it } from 'vitest'
 import type { ApiResponse } from '../src/app/api.ts'
 import { server } from './fixtures/panel-server.ts'
-import { click, mount, settle, text, usePanel } from './fixtures/panel.tsx'
+import { click, find, mount, settle, usePanel } from './fixtures/panel.tsx'
 
 usePanel()
 
@@ -35,7 +35,7 @@ async function view(index: number) {
   await click(buttons[index]!)
 }
 
-it('links the selected satellite workspace to its own ticket and read-only worker; returning to the primary releases the slot', async () => {
+it('links the selected satellite workspace to its own ticket and native worker; returning to the primary releases the slot', async () => {
   projects()
   server.projectWorkspaces = (id, offset) => offset ? page('Archive') : page(id === '2' ? 'TFT' : 'Play', 30)
   await mount(undefined, { registerWorkspaceSidebar })
@@ -43,17 +43,15 @@ it('links the selected satellite workspace to its own ticket and read-only worke
   await view(1)
   expect(sidebar()?.textContent).toContain('/work/TFT')
   await click(sidebar()!.querySelector('summary')!)
-  await click('TFT task')
-  expect(text()).toContain('Saved transcript of worker-t1')
-  expect(server.requests).toContainEqual({ method: 'GET', path: 'sessions/worker-t1/history', projectId: '2' })
+  expect(find('TFT task').getAttribute('href')).toBe('/orchestrator/native/2/#superagent-worker=t1&session=worker-t1')
   expect(server.opened).toEqual([])
-  await click('关闭')
   await click('查看工单 · TFT task')
   expect(server.requests).toContainEqual({ method: 'GET', path: 'tickets/t1', projectId: '2' })
   await click('下一页')
   expect(sidebar()?.textContent).toContain('/work/Archive')
   await view(2)
   expect(sidebar()?.textContent).toContain('/work/Play')
+  expect(find('Play task').getAttribute('href')).toBe('/orchestrator/native/3/#superagent-worker=t1&session=worker-t1')
   expect(sidebar()?.textContent).not.toContain('Archive')
   await view(0)
   expect(sidebar()).toBeNull()
