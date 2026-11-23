@@ -24,7 +24,7 @@ function nativePath(raw: string) {
       || /[\\?#\u0000-\u001f\u007f]/.test(part))) return
   if ([...new URLSearchParams(query).keys()].some(key => /^(?:token|access_token)$/i.test(key))) return
   const route = match[2]!
-  if (!(route === '/' || route === '/api' || /^\/(?:plugins|assets|api)\//.test(route)
+  if (!(route === '/' || route === '/api' || route === '/open-in-app/apps' || /^\/(?:plugins|assets|api)\//.test(route)
       || /^\/(?:manifest\.webmanifest|favicon(?:-dark)?\.svg)$/.test(route))) return
   return { id: match[1]!, route, upstream: route + query }
 }
@@ -102,6 +102,7 @@ export function nativeProjectMount(ctx: Context) {
     try {
       const headers = browserHeaders(req)
       const path = nativePath(req.url ?? '')
+      if (path?.route === '/open-in-app/apps' && req.method !== 'GET') return deny(res, 404)
       if (!path || !(req.method === 'GET' || req.method === 'HEAD' ||
           (req.method === 'POST' && (path.route === '/api' || path.route.startsWith('/api/')))))
         return deny(res, 404)

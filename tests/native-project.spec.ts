@@ -94,6 +94,9 @@ it('opens a cookie-authenticated native index and a live duplex mux on the origi
     expect(result.headers['cache-control']).toContain('no-store')
     expect((await call(port, root + 'plugins/??example/client.js&rev=0')).headers['cache-control']).toContain('immutable')
     expect((await call(port, root + 'api', { 'content-type': 'application/json' }, '{"client":"RPC"}')).text).toBe('{"client":"RPC"}')
+    expect((await call(port, root + 'open-in-app/apps')).status).toBe(200)
+    expect((await call(port, root + 'open-in-app/apps', {}, '{}')).status).toBe(404)
+    expect((await call(port, root + 'open-in-app/open', {}, '{}')).status).toBe(404)
     expect([...routes.keys()]).toEqual([mux])
     const ws = request({ hostname: '127.0.0.1', port, path: mux, headers: { host, cookie, origin: 'http://' + host,
       connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } })

@@ -19,7 +19,7 @@ function fixture() {
   const sessions = { phase: 'ready', ids: [id, 'router'], byId: { [id]: {}, router: {} } }
   const workspaces = { phase: 'ready', state: 'ready', archivedSessionIds: [] as string[] }
   const open = vi.fn()
-  const host = { sessions: { list: { getSnapshot: () => sessions, subscribe }, refresh: vi.fn() },
+  const host = { sessions: { list: { getSnapshot: () => sessions, subscribe }, refresh: vi.fn(async () => {}) },
     workspaces: { list: { getSnapshot: () => workspaces, subscribe } }, uiWorkspace: { openSession: open } } as unknown as NativeHost
   const repository = 'owner/project'
   const project = { repositoryId: projectId, repository, runtime: { primary: false } }
@@ -55,13 +55,28 @@ it('rejects foreign, archived, fallback-only and malformed links without selecti
   f.state.setup.accounts.repository = 'owner/project'
   f.ticket.sessionId = 'worker-other'
   await expect(check()).rejects.toThrow(zh.nativeSessionMismatch)
-  f.ticket.sessionId = id; f.workspaces.archivedSessionIds.push(id)
+  f.ticket.sessionId = id; f.workspaces.archivedSessionIds.push(id); f.sessions.ids = []
   await expect(check()).rejects.toThrow(zh.nativeSessionArchived)
-  f.workspaces.archivedSessionIds = []; f.sessions.ids = []
+  f.workspaces.archivedSessionIds = []
   await expect(check()).rejects.toThrow(zh.sessionNotListed)
   await expect(check('#superagent-master=router-other')).rejects.toThrow(zh.nativeSessionMismatch)
   await expect(check('')).rejects.toThrow(zh.nativeLinkInvalid)
   expect(f.open).not.toHaveBeenCalled()
+})
+
+it('recovers a missed initial list RPC once the workspace stream is online, and never busy-polls it', async () => {
+  const f = fixture()
+  f.sessions.phase = 'pending'; f.workspaces.phase = 'pending'
+  const result = openProjectConversation(f.host, f.call, projectId, fragment, t, signal())
+  await vi.waitFor(() => expect(f.listeners.size).toBeGreaterThan(0))
+  f.notify()
+  expect(f.host.sessions.refresh).not.toHaveBeenCalled()
+  f.workspaces.phase = 'ready'; f.notify(); f.notify()
+  expect(f.host.sessions.refresh).toHaveBeenCalledOnce()
+  expect(f.open).not.toHaveBeenCalled()
+  f.sessions.phase = 'ready'; f.notify()
+  await result
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(id)
 })
 
 it('can open the verified router and stop a pending worker selection when navigation is cancelled', async () => {
@@ -105,6 +120,17 @@ it('shows a recoverable error on a cold start with offline RPC, keeps the same r
     expect(fetches).toEqual(['projects', 'state', 'tickets/789'])
     expect(f.open).toHaveBeenCalledExactlyOnceWith(id)
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+    // Following another link in the same mounted shell validates it anew. Browsing archived rows is an explicit choice.
+    f.workspaces.archivedSessionIds.push('router')
+    window.history.replaceState(null, '', '/orchestrator/native/54/#superagent-master=router')
+    await act(async () => { window.dispatchEvent(new Event('hashchange')) })
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(zh.nativeSessionArchived)
+    const browse = [...document.querySelectorAll('a')].find(link => link.textContent === zh.nativeBrowseWorkspaces)!
+    expect(browse.getAttribute('href')).toBe('/orchestrator/native/54/#superagent-workspaces')
+    window.history.replaceState(null, '', browse.href)
+    await act(async () => { window.dispatchEvent(new Event('hashchange')) })
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(f.open).toHaveBeenCalledTimes(1)
   } finally { act(() => view.unmount()); container.remove() }
 })
 
