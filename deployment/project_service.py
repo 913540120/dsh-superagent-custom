@@ -109,6 +109,27 @@ def validate_shared(shared, manifest):
     return {"chatId": manifest["chatId"], "description": description, "signals": signals, "allowedUsers": users}
 
 
+def worker_memory_status(limit_percent):
+    """Describe the same whole-host admission threshold used by the Worker pool."""
+    used_percent = None
+    blocked = True
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8")
+        values = {}
+        for key in ("MemTotal", "MemAvailable"):
+            rows = re.findall(rf"^{key}:\s+([0-9]+)\s+kB\s*$", text, re.M)
+            if len(rows) != 1 or int(rows[0]) > 9_007_199_254_740_991:
+                raise ValueError("Invalid memory sample")
+            values[key] = int(rows[0])
+        total, available = values["MemTotal"], values["MemAvailable"]
+        if total > 0 and 0 <= available <= total:
+            used_percent = (total - available) * 100.0 / total
+            blocked = used_percent >= limit_percent
+    except (OSError, UnicodeError, ValueError, KeyError):
+        pass
+    return {"limitPercent": limit_percent, "usedPercent": used_percent, "blocked": blocked}
+
+
 def global_workers():
     if not WORKER_POOL:
         return None
@@ -117,11 +138,21 @@ def global_workers():
         return None
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            limit, memory_limit = 2, None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_capacity'").fetchone():
+                policy = db.execute("SELECT limitValue,memoryLimitPercent FROM worker_capacity WHERE id=1").fetchone()
+                if (policy is None or type(policy[0]) is not int or not 1 <= policy[0] <= 16
+                        or (policy[1] is not None and (type(policy[1]) is not int or not 1 <= policy[1] <= 99))):
+                    return None
+                limit, memory_limit = policy
             # An abandoned waiter's eligibility expires after 45s; an occupied seat has no time-based expiry.
             running, queued = db.execute("""SELECT count(slot),
                 count(CASE WHEN slot IS NULL AND seen >= ? THEN 1 END)
                 FROM worker_slot""", (int(time.time() * 1000) - 45_000,)).fetchone()
-        return {"limit": 2, "running": running, "queued": queued}
+        result = {"limit": limit, "running": running, "queued": queued}
+        if memory_limit is not None:
+            result["memory"] = worker_memory_status(memory_limit)
+        return result
     except sqlite3.Error:
         return None
 

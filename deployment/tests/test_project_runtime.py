@@ -46,6 +46,62 @@ class ParallelProjects(unittest.TestCase):
                 self.assertEqual(manager.global_workers(), {"limit": 2, "running": 2, "queued": 1})
                 self.assertEqual(db.execute("SELECT count(*) FROM worker_slot").fetchone()[0], 4)
 
+    def test_machine_pool_reports_shared_capacity_and_memory_gate_without_mutating_slots(self):
+        path = self.base / "pool.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE worker_slot(slot INTEGER, seen INTEGER)")
+            db.execute("CREATE TABLE worker_capacity(id INTEGER PRIMARY KEY, limitValue INTEGER, memoryLimitPercent INTEGER)")
+            db.execute("INSERT INTO worker_capacity VALUES (1,4,60)")
+            db.executemany("INSERT INTO worker_slot VALUES (?,?)", [(1, 0), (3, 0), (None, 99_000)])
+            db.commit()
+            with patch.object(manager, "WORKER_POOL", str(path)), patch.object(manager.time, "time", return_value=100):
+                with patch.object(Path, "read_text", return_value="MemTotal: 1000 kB\nMemAvailable: 400 kB\n"):
+                    self.assertEqual(manager.global_workers(), {"limit": 4, "running": 2, "queued": 1,
+                        "memory": {"limitPercent": 60, "usedPercent": 60, "blocked": True}})
+                with patch.object(Path, "read_text", return_value="MemTotal: 1000 kB\nMemAvailable: 401 kB\n"):
+                    memory = manager.global_workers()["memory"]
+                    self.assertEqual(memory["usedPercent"], 59.9)
+                    self.assertFalse(memory["blocked"])
+                db.execute("UPDATE worker_capacity SET limitValue=3,memoryLimitPercent=NULL")
+                db.commit()
+                with patch.object(Path, "read_text", side_effect=AssertionError("Disabled memory policy must not sample memory")):
+                    self.assertEqual(manager.global_workers(), {"limit": 3, "running": 2, "queued": 1})
+                self.assertEqual(db.execute("SELECT slot,seen FROM worker_slot ORDER BY rowid").fetchall(),
+                                 [(1, 0), (3, 0), (None, 99_000)])
+
+    def test_memory_status_fails_closed_when_the_sample_is_unavailable_or_invalid(self):
+        for sample in ("", "MemTotal: 0 kB\nMemAvailable: 0 kB\n",
+                       "MemTotal: 1000 kB\nMemAvailable: 1001 kB\n", "MemTotal: 1000 kB\n",
+                       "MemTotal: 1000 kB\nMemTotal: 1000 kB\nMemAvailable: 500 kB\n",
+                       "MemTotal: 1000 kB\nMemAvailable: 500 kB\nMemAvailable: 500 kB\n",
+                       "MemTotal: 9007199254740992 kB\nMemAvailable: 500 kB\n",
+                       "MemTotal: 1000 kB\nMemAvailable: 9007199254740992 kB\n"):
+            with self.subTest(sample=sample), patch.object(Path, "read_text", return_value=sample):
+                self.assertEqual(manager.worker_memory_status(60), {"limitPercent": 60, "usedPercent": None, "blocked": True})
+        with patch.object(Path, "read_text", side_effect=OSError("unavailable")):
+            self.assertTrue(manager.worker_memory_status(60)["blocked"])
+
+    def test_memory_status_accepts_trailing_whitespace_and_safe_integer_boundary(self):
+        samples = (("MemTotal: 1000 kB \t\nMemAvailable: 400 kB\t\n", 60),
+                   ("MemTotal: 9007199254740991 kB\nMemAvailable: 0 kB\n", 100))
+        for sample, expected in samples:
+            with self.subTest(sample=sample), patch.object(Path, "read_text", return_value=sample):
+                self.assertEqual(manager.worker_memory_status(60),
+                                 {"limitPercent": 60, "usedPercent": expected, "blocked": True})
+
+    def test_invalid_capacity_is_not_misreported_as_a_healthy_legacy_pool(self):
+        path = self.base / "pool.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE worker_slot(slot INTEGER, seen INTEGER)")
+            db.execute("CREATE TABLE worker_capacity(id INTEGER PRIMARY KEY, limitValue INTEGER, memoryLimitPercent INTEGER)")
+            db.commit()
+            with patch.object(manager, "WORKER_POOL", str(path)):
+                self.assertIsNone(manager.global_workers())
+                for capacity, threshold in ((0, None), (17, None), (4, 0), (4, 100)):
+                    db.execute("INSERT OR REPLACE INTO worker_capacity VALUES (1,?,?)", (capacity, threshold))
+                    db.commit()
+                    self.assertIsNone(manager.global_workers())
+
     def test_existing_history_seed_is_per_project_and_never_repeated(self):
         state = self.base / "state"
         make_source(state)

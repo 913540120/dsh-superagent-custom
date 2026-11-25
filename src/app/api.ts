@@ -49,7 +49,8 @@ export interface ProjectList {
   current: string | null
   projects: Project[]
   operation: ProjectOperation | null
-  globalWorkers?: { limit: number; running: number; queued: number }
+  globalWorkers?: { limit: number; running: number; queued: number
+    memory?: { limitPercent: number; usedPercent: number | null; blocked: boolean } }
   sharedFeishu?: ProjectChat & { repositories: string[]; allowedUsers?: ProjectUser[] }
 }
 export interface ProjectWorkspace {

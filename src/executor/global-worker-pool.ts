@@ -4,9 +4,34 @@ import { chmodSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const LIMIT = 2
 // Effects normally poll every few seconds. A cancelled/paused waiter cannot indefinitely block the head of the queue.
 const WAIT_FRESH_MS = 45_000
+const SLOT_TABLE = `CREATE TABLE worker_slot (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket TEXT NOT NULL,
+  owner TEXT NOT NULL, pid INTEGER NOT NULL, birth TEXT NOT NULL, boot TEXT NOT NULL,
+  groupPath TEXT NOT NULL, groupInode TEXT NOT NULL, invocation TEXT NOT NULL,
+  seen INTEGER NOT NULL, slot INTEGER UNIQUE CHECK(slot >= 1),
+  state TEXT GENERATED ALWAYS AS (CASE WHEN slot IS NULL THEN 'waiting' ELSE 'held' END) VIRTUAL,
+  UNIQUE(project,ticket)
+)`
+const SLOT_COLUMNS = 'seq,project,ticket,owner,pid,birth,boot,groupPath,groupInode,invocation,seen,slot'
+
+/** Linux's available-memory estimate excludes reclaimable cache from pressure; missing or malformed values are unknown. */
+export function memoryUsedPercent(meminfo: string): number | undefined {
+  const read = (name: string) => {
+    const rows = [...meminfo.matchAll(new RegExp(`^${name}:\\s+(\\d+)\\s+kB\\s*$`, 'gm'))]
+    if (rows.length !== 1) return undefined
+    const value = Number(rows[0]![1])
+    return Number.isSafeInteger(value) ? value : undefined
+  }
+  const total = read('MemTotal'), available = read('MemAvailable')
+  if (total === undefined || total <= 0 || available === undefined || available > total) return undefined
+  return (total - available) * 100 / total
+}
+
+function hostMemoryUsedPercent(): number | undefined {
+  return memoryUsedPercent(readFileSync('/proc/meminfo', 'utf8'))
+}
 
 interface Owner {
   pid: number
@@ -56,7 +81,7 @@ function ownerAlive(owner: Owner, self: Owner): boolean {
   } catch (error) { return !gone(error) }
 }
 
-/** Shares two worker slots across project hosts and queues waiting tickets in SQLite. */
+/** Shares configured worker slots across project hosts, retaining queued tickets while memory admission is closed. */
 export class GlobalWorkerPool {
   private readonly db: DatabaseSync
   private readonly ownerId = randomUUID()
@@ -69,23 +94,19 @@ export class GlobalWorkerPool {
   }
 
   constructor(path: string, private readonly project: string, private readonly self: Owner,
-    private readonly isAlive: (owner: Owner, self: Owner) => boolean = ownerAlive) {
+    private readonly isAlive: (owner: Owner, self: Owner) => boolean = ownerAlive,
+    private readonly sampleMemory: () => number | undefined = hostMemoryUsedPercent) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     try {
       chmodSync(path, 0o600)
       // Keep SQLite's default rollback journal: multiple units can bootstrap the same file simultaneously.
       // Negotiating journal modes during startup upgrades read locks and can bypass SQLite's busy handler.
-      this.db.exec(`PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL;
-        CREATE TABLE IF NOT EXISTS worker_slot (
-          seq INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket TEXT NOT NULL,
-          owner TEXT NOT NULL, pid INTEGER NOT NULL, birth TEXT NOT NULL, boot TEXT NOT NULL,
-          groupPath TEXT NOT NULL, groupInode TEXT NOT NULL, invocation TEXT NOT NULL,
-          seen INTEGER NOT NULL, slot INTEGER UNIQUE CHECK(slot IN (1,2)),
-          state TEXT GENERATED ALWAYS AS (CASE WHEN slot IS NULL THEN 'waiting' ELSE 'held' END) VIRTUAL,
-          UNIQUE(project,ticket)
-        )`)
-      this.atomic(() => this.reap())
+      this.db.exec('PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL;')
+      this.atomic(() => {
+        this.initializeSchema()
+        this.reap()
+      })
     } catch (error) { this.db.close(); throw error }
   }
 
@@ -101,14 +122,27 @@ export class GlobalWorkerPool {
       const own = this.db.prepare('SELECT owner,slot FROM worker_slot WHERE project=? AND ticket=?').get(this.project, ticket)!
       if (own.owner !== this.ownerId) return false
       if (own.slot !== null) return true
+      const policy = this.db.prepare('SELECT limitValue,memoryLimitPercent FROM worker_capacity WHERE id=1').get()
+      const limit = policy?.limitValue, memoryLimit = policy?.memoryLimitPercent
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 16
+        || (memoryLimit !== null && (typeof memoryLimit !== 'number' || !Number.isInteger(memoryLimit) || memoryLimit < 1 || memoryLimit > 99))) return false
       const used = this.db.prepare('SELECT slot FROM worker_slot WHERE slot IS NOT NULL').all()
-      if (used.length === LIMIT) return false
+      // Lowering capacity never evicts a holder. All processes read the same policy within this admission transaction.
+      if (used.length >= limit) return false
+      if (memoryLimit !== null) {
+        try {
+          const usedPercent = this.sampleMemory()
+          if (usedPercent === undefined || !Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100 || usedPercent >= memoryLimit) return false
+        } catch { return false }
+      }
       // Rank free seats by project first, preserving FIFO among projects at equal utilization and within each project.
       const eligible = this.db.prepare(`SELECT owner,ticket FROM worker_slot AS waiter WHERE slot IS NULL
         ORDER BY (SELECT count(*) FROM worker_slot AS busy WHERE busy.project=waiter.project AND busy.slot IS NOT NULL)
-          + row_number() OVER (PARTITION BY project ORDER BY seq), seq LIMIT ?`).all(LIMIT - used.length)
+          + row_number() OVER (PARTITION BY project ORDER BY seq), seq LIMIT ?`).all(limit - used.length)
       if (!eligible.some(row => row.owner === this.ownerId && row.ticket === ticket)) return false
-      const slot = used.some(row => row.slot === 1) ? 2 : 1
+      let slot = 1
+      while (used.some(row => row.slot === slot)) slot++
+      if (slot > limit) return false
       this.db.prepare('UPDATE worker_slot SET slot=? WHERE owner=? AND ticket=?').run(slot, this.ownerId, ticket)
       return true
     })
@@ -123,6 +157,27 @@ export class GlobalWorkerPool {
     // Keep the handle open on SQLITE_BUSY so a hot reload can retry cleanup in the same still-live process.
     this.db.prepare('DELETE FROM worker_slot WHERE owner=?').run(this.ownerId)
     this.db.close()
+  }
+
+  private initializeSchema(): void {
+    const table = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='worker_slot'").get()
+    if (!table) this.db.exec(SLOT_TABLE)
+    else if (/CHECK\s*\(\s*slot\s+IN\s*\(\s*1\s*,\s*2\s*\)\s*\)/i.test(String(table.sql))) {
+      // SQLite cannot alter a CHECK in place. Preserve all leases, FIFO sequence numbers and the AUTOINCREMENT high-water mark.
+      const sequence = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='worker_slot'").get()?.seq ?? 0
+      this.db.exec(`ALTER TABLE worker_slot RENAME TO worker_slot_v1;
+        ${SLOT_TABLE};
+        INSERT INTO worker_slot(${SLOT_COLUMNS}) SELECT ${SLOT_COLUMNS} FROM worker_slot_v1;
+        DROP TABLE worker_slot_v1;`)
+      this.db.prepare("INSERT INTO sqlite_sequence(name,seq) SELECT 'worker_slot',? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='worker_slot')").run(sequence)
+      this.db.prepare("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='worker_slot'").run(sequence)
+    }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS worker_capacity (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      limitValue INTEGER NOT NULL CHECK(typeof(limitValue)='integer' AND limitValue BETWEEN 1 AND 16),
+      memoryLimitPercent INTEGER CHECK(memoryLimitPercent IS NULL OR (typeof(memoryLimitPercent)='integer' AND memoryLimitPercent BETWEEN 1 AND 99))
+    );
+    INSERT OR IGNORE INTO worker_capacity(id,limitValue,memoryLimitPercent) VALUES (1,2,NULL);`)
   }
 
   private reap(): void {

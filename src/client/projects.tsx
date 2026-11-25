@@ -66,6 +66,14 @@ export function ProjectsPage() {
       {data?.globalWorkers && !projects.error && <p className="dt-row-meta">
         {t('globalWorkerLoad', { running: data.globalWorkers.running, limit: data.globalWorkers.limit, queued: data.globalWorkers.queued })}
       </p>}
+      {data?.globalWorkers?.memory && !projects.error && <>
+        <p className="dt-row-meta">{t('globalWorkerMemory', { used: data.globalWorkers.memory.usedPercent === null
+          ? t('globalWorkerMemoryUnknown') : data.globalWorkers.memory.usedPercent.toFixed(1) + '%',
+          limit: data.globalWorkers.memory.limitPercent })}</p>
+        {data.globalWorkers.memory.blocked && <p className="dt-banner" role="status">
+          {t(data.globalWorkers.memory.usedPercent === null ? 'globalWorkerMemoryUnavailable' : 'globalWorkerMemoryBlocked')}
+        </p>}
+      </>}
       {!data && !projects.error && <p className="dt-hint">{t('loading')}</p>}
       {data?.projects.length === 0 && <p className="dt-hint">{t('projectNone')}</p>}
       <ul className="dt-list">{data?.projects.map(project => <li className="dt-row dt-project-row" key={project.repositoryId}>
