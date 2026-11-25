@@ -50,7 +50,9 @@ Worker subagents, including nested ones, use DeepSeek Harness's `standard` prese
 
 Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
 
-A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+A failed command fails the Ticket and records its output. On retry, preparation can start again in a clean path. If a failed or interrupted preparation left files, the Ticket reports `blocked` and preserves them for inspection. Move the incomplete workspace aside and reconcile any partial Git worktree registration before retrying. Previously prepared workspaces remain available. Stopping a Ticket cancels its running prepare command and releases its worker slot after the command exits.
+
+A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
 
 ### Concurrency
 
@@ -91,8 +93,13 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 
 ## How a Ticket ends
 
-- **Ready without a pull request:** a `ready` Report ends the Ticket as completed.
-- **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
+- **Completed work.** A `ready` Report completes a Ticket that follows no pull request. A verified read-only answer fulfils a request for information, including an investigation that finds no defect. The worker can answer the current human Trigger and complete the Ticket in the same Report.
+- **Abandoned work.** A withdrawn or superseded request can end as `dropped`. A worker explaining that outcome to the requester includes a `drop_reason`. A later human message on the Ticket's Threads can resume it.
+
+When a Report includes Git evidence, the host reads the current HEAD from the Ticket's worktree. For a named file it also reads the last commit that changed that path in the history of that HEAD. A later commit to another file makes these two revisions differ.
+
+For a follow-up, the host compares the current HEAD with the HEAD it recorded in the preceding Assignment's final Report for the same Ticket and worktree. Identical commit IDs mean the two checks saw the same HEAD. Different IDs establish that HEAD changed between the checks. If either check lacks a verified HEAD, the comparison is unavailable. A commit mentioned in an older summary or in a file's history cannot establish the previous HEAD.
+
 ### Pull requests
 
 A Ticket follows the pull request it started from once its Executor reports it. It also follows each pull request opened from its branch once reported by the Executor or found by the GitHub Source. Reopened pull requests are followed again.

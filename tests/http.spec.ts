@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
@@ -6,24 +6,115 @@ import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
+import * as projects from '../src/app/project-controller.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
+function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', sessionController = {}, port = 3082, workspaceRegistry = {}) {
   let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  const ctx = { sessionController, workspaceRegistry, webServer: { host, port, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
   registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
-    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
+    const sent = Object.fromEntries(Object.entries({ host: `127.0.0.1:${port}`, 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
     const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
 }
+
+it('pages the satellite registry and opens only Workers known to that project', async () => {
+  const workerTitles = vi.fn(() => new Map([['mine', 'Current task']]))
+  const run = { store: { read: { workerTitles } }, configured: () => true, deployment: { repository: 'owner/tft' } }
+  const registry = { list: vi.fn(() => [
+    { id: 'a', path: '/a', title: 'Empty', sessionIds: [] },
+    { id: 'b', path: '/b', title: 'With Workers', sessionIds: ['manual', 'worker-mine', 'worker-foreign'] },
+  ]) }
+  vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+  try {
+    const primary = serve(run, '127.0.0.1', {}, 3082, registry)
+    expect((await primary('GET', 'project-workspaces')).status).toBe(404)
+    const satellite = serve(run, '127.0.0.1', {}, 39101, registry)
+    expect((await satellite('GET', 'project-workspaces', undefined, { 'x-orchestrator-expected-repository': 'owner/sdk' })).status).toBe(409)
+    expect(registry.list).not.toHaveBeenCalled()
+    expect((await satellite('GET', 'project-workspaces?limit=1')).body).toEqual({
+      items: [{ id: 'a', path: '/a', title: 'Empty', sessions: [] }], next_offset: 1,
+    })
+    expect((await satellite('GET', 'project-workspaces?offset=1&limit=1')).body).toEqual({
+      items: [{ id: 'b', path: '/b', title: 'With Workers', sessions: [{ ticketId: 'mine', sessionId: 'worker-mine', title: 'Current task' }] }], next_offset: null,
+    })
+    expect(workerTitles.mock.calls).toEqual([[[]], [['mine', 'foreign']]])
+    expect((await satellite('POST', 'project-workspaces')).status).toBe(404)
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '0')
+    expect((await satellite('GET', 'project-workspaces')).status).toBe(404)
+  } finally { vi.unstubAllEnvs() }
+})
+
+it('reads only the project Router and its own tickets, including earlier pages of an archived session', async () => {
+  const inspected: string[] = []
+  const events = Array.from({ length: 20 }, (_, index) => ({ type: 'user/message',
+    data: { role: 'user', content: [{ type: 'text', text: `message ${index}` }] } }))
+  const call = serve({ masterId: 'router-b', store: { tickets: { get: (id: string) => id === 'own' ? { id } : undefined } } },
+    '127.0.0.1', { inspect: async (id: string) => { inspected.push(id); return { events } } })
+  expect((await call('GET', 'sessions/worker-own/history')).body).toMatchObject({ entries: [
+    ...events.slice(4).map((_, index) => ({ index: index + 4, role: 'user', text: `message ${index + 4}` })),
+  ], before: 4 })
+  expect((await call('GET', 'sessions/worker-own/history?before=4')).body).toMatchObject({ entries:
+    events.slice(0, 4).map((_, index) => ({ index, text: `message ${index}` })), before: null })
+  expect((await call('GET', 'sessions/router-b/history')).status).toBe(200)
+  expect((await call('GET', 'sessions/router-a/history')).status).toBe(404)
+  expect((await call('GET', 'sessions/worker-other/history')).status).toBe(404)
+  expect(inspected).toEqual(['worker-own', 'worker-own', 'router-b'])
+})
+
+it('refuses a project mismatch before any forwarded mutation can run', async () => {
+  const call = serve({ configured: () => true, deployment: { repository: 'owner/other' } })
+  expect((await call('POST', 'executor/pause', { paused: true }, { 'x-orchestrator-expected-repository': 'owner/wanted' })).status).toBe(409)
+  expect((await call('GET', 'state', undefined, { 'x-orchestrator-project': 'localhost:3000' })).status).toBe(400)
+  expect((await call('GET', 'projects', undefined, { 'x-orchestrator-project': '2' })).status).toBe(400)
+})
+
+it('uses the selected project lookup and preserves identity and readiness checks', async () => {
+  const project = { repositoryId: '22', repository: 'owner/correct', chatName: 'chat', chatId: 'oc_chat', runtime: {
+    status: 'online' as const, port: 3082, primary: true, paused: false,
+  } }
+  const selected = vi.spyOn(projects, 'controllerProject').mockResolvedValue(project)
+  const catalog = vi.spyOn(projects, 'controllerRequest')
+  try {
+    const call = serve({ configured: () => true, deployment: { repository: project.repository }, models: () => ({}) })
+    const get = () => call('GET', 'models', undefined, { 'x-orchestrator-project': '22' })
+    expect((await get()).status).toBe(200)
+    selected.mockResolvedValueOnce({ ...project, repositoryId: '33' })
+    expect((await get()).status).toBe(409)
+    selected.mockResolvedValueOnce({ ...project, runtime: { ...project.runtime, status: 'offline', port: null } })
+    expect((await get()).status).toBe(503)
+    expect(selected.mock.calls).toEqual([['22'], ['22'], ['22']])
+    expect(catalog).not.toHaveBeenCalled()
+  } finally {
+    selected.mockRestore()
+    catalog.mockRestore()
+  }
+})
+
+it('rejects malformed global onboarding before forwarding to the deployment controller', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+  try {
+    const call = serve({})
+    const route = 'projects/configure'
+    const draft = { repository: 'owner/project', chatId: null, revision: null,
+      shared: { chatId: 'oc_group', description: 'Example client', signals: ['example'], allowedUsers: ['ou_user'] } }
+    for (const invalid of [{ ...draft, shared: null }, { ...draft, repository: '../project' }, { ...draft, chatId: 'oc_group' },
+      { ...draft, shared: { ...draft.shared, allowedUsers: [] } }, { ...draft, socketPath: '/tmp/socket' }]) {
+      expect((await call('POST', route, invalid)).status).toBe(400)
+    }
+    expect((await call('POST', route, draft, { origin: 'https://other.example' })).status).toBe(403)
+    expect((await call('POST', route, draft, { 'x-orchestrator-project': '2' })).status).toBe(400)
+    expect((await call('GET', 'projects/invalid/receipts')).status).toBe(400)
+  } finally { vi.unstubAllEnvs() }
+})
 
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []

@@ -1,7 +1,7 @@
 /** Browser plugin entry point registering the sidebar icon, main management panel, and Plugin Manager config view. */
 import { useCallback, useEffect, useRef } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
+import type { MainPanelId, PanelInfo, UsePanelInfo } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SidebarPanelIconOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -13,10 +13,13 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
+import { ProjectWorkspaceSlot, type RegisterWorkspaceSidebar } from './project-workspaces.tsx'
+import { NativeReturn, NativeSessionLaunch, nativeProjectId, type NativeHost } from './native-session.tsx'
+import { HOME, initialLocation, remember } from './route.ts'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
 
-type ClientContext = Context & { sessions: ISessions }
+type ClientContext = Context & { sessions: ISessions } & NativeHost
 const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 const ENTRY = 'dsh-superagent'
@@ -28,7 +31,11 @@ function HammerIcon({ size }: SidebarPanelIconOwnerProps) {
 }
 
 /** Mounted panel wrapper; cancels any pending Session navigation when a new one starts or the panel unmounts. */
-function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
+function Mounted({ ctx, t, usePanelInfo }: { ctx: ClientContext; t: T; usePanelInfo: UsePanelInfo }) {
+  const active = usePanelInfo((info: PanelInfo) => info.activePanelId === PANEL_ID)
+  const registerWorkspaceSidebar = useCallback<RegisterWorkspaceSidebar>(attach =>
+    ctx.slots.inject('sidebar.workspaces', () => ctx.slots.register({ name: 'sidebar.workspaces', priority: -10, locale: NS,
+      inject: () => ({ attach }) }, ProjectWorkspaceSlot)), [ctx])
   const pending = useRef<AbortController>(undefined)
   useEffect(() => () => { pending.current?.abort() }, [])
   const openSession = useCallback(async (id: string) => {
@@ -42,16 +49,34 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
     }
   }, [ctx, t])
   const form = usePageForm(ctx.get('configForms')?.get<Record<string, unknown>>(ENTRY))
-  return <App t={t} openSession={openSession} deploymentForm={form} />
+  return <App t={t} openSession={openSession} deploymentForm={form}
+    registerWorkspaceSidebar={active ? registerWorkspaceSidebar : undefined} />
 }
 
-export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
+export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace', 'workspaces', 'layout']
 /** Registers the panel, sidebar icon, and Plugin Manager config view; `configForms` is optional (without it, machine settings are read-only). */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
-  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
-    (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
+  const nativeId = nativeProjectId(window.location.pathname)
+  if (nativeId) {
+    ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id: ENTRY, locale: NS },
+      () => <NativeSessionLaunch host={ctx} projectId={nativeId} t={t} />))
+    ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({ name: 'sidebar.footer.action', id: ENTRY, locale: NS },
+      ({ wide }: { wide: boolean }) => <NativeReturn projectId={nativeId} wide={wide} t={t} />))
+    return
+  }
+  ctx.slots.inject('main', () => {
+    const dispose = ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
+      (props: { t: T; usePanelInfo: UsePanelInfo }) => <Mounted ctx={ctx} t={props.t} usePanelInfo={props.usePanelInfo} />)
+    const returnProject = /^#superagent-project=(\d{1,20})$/.exec(window.location.hash)?.[1]
+    if (returnProject) {
+      if (initialLocation().projectId !== returnProject) remember({ projectId: returnProject, stack: [], route: HOME })
+      ctx.layout.selectPanel(PANEL_ID)
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
+    return dispose
+  })
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
   ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },
     (props: PluginConfigViewProps & { t: T }) => <PluginConfig t={props.t} view={props.view} form={props.form} />))

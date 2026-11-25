@@ -344,6 +344,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/project-controller.ts` | Forwards panel project requests through the deployment controller's Unix socket |
+| `src/app/native-project.ts` | Serves a registered project's native DSH client and WebSocket through the logged-in browser's loopback connection |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
@@ -353,6 +354,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
+| `src/executor/global-worker-pool.ts` | `GlobalWorkerPool` coordinates two worker slots across project runtimes through SQLite, prioritizes waiting projects with fewer occupied slots, and recovers capacity after a runtime exits |
+| `src/executor/worker-leases.ts` | `WorkerLeases` acquires a shared slot before a Ticket's worker starts and holds it until preparation, turns and background work finish |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
@@ -372,13 +375,19 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-project.ts` | Restricts managed project messages to the project's registered Feishu chat |
+| `src/sources/feishu-project-registry.ts` | Reads live project and sender bindings from the panel registry over the deployment's original shared chat configuration |
+| `src/sources/feishu-routing.ts` | Binds shared-chat topics to a repository and durably delivers their messages to that project's intake |
+| `src/sources/feishu-project-intent.ts` | Selects from the requester's eligible project profiles or requests clarification for an unbound Feishu topic |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
-| `src/client/projects.tsx` | Registers repository and Feishu chat pairs and follows project switches through restarts |
+| `src/client/projects.tsx` | Registers projects, shows the state of each runtime, and selects the project viewed in this browser tab |
+| `src/client/project-receipts.tsx` | Loads recent shared-chat deliveries on demand and opens a linked ticket in its owning project |
+| `src/client/project-workspaces.tsx` | Shows the selected project's registered directories and opens its tickets and Worker conversations from the DSH sidebar |
+| `src/client/native-session.tsx` | Verifies the selected project's saved conversation and opens it in the host workspace |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
@@ -413,9 +422,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
+| `tests/feishu-routing.spec.ts` | Project selection, topic ownership, duplicate delivery and restart recovery in a shared Feishu chat |
+| `tests/feishu-project-intent.spec.ts` | Profile matches, semantic selection, ambiguous evidence and model failure handling |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
+| `tests/global-worker-pool.spec.ts` | Competing project runtimes, queue order, cancellation and recovery after a worker process exits |
+| `tests/global-worker-execution.spec.ts` | A third Assignment starts when a slot opens, direct Session turns wait for capacity, and background work keeps its slot through a reload |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
@@ -431,7 +444,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
-| `tests/panel-projects.spec.tsx` | Registers the selected Feishu chat and verifies project switch status and ticket history navigation |
+| `tests/panel-projects.spec.tsx` | Covers project registration, runtime startup, per-tab selection and ticket history navigation |
+| `tests/panel-workspaces.spec.tsx` | Checks sidebar navigation, project isolation during slow reads, and restoration of the primary workspace list |
+| `tests/native-project.spec.ts` | Checks browser admission, project ownership, HTTP resources, and the native project's WebSocket |
+| `tests/native-session.spec.tsx` | Checks that a project link opens the original conversation after its catalog loads, and reports a missing or mismatched session |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |

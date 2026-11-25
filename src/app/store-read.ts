@@ -8,6 +8,15 @@ export function storeReads(db: DatabaseSync) {
   return {
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
+  /** Look up just the managed Worker titles on a page of DSH workspaces, using the ticket primary key. */
+  workerTitles(ids: string[]): Map<string, string> {
+    if (!ids.length) return new Map()
+    const rows = db.prepare(`SELECT id, value ->> '$.title' AS title FROM ticket
+      WHERE id IN (SELECT value FROM json_each(?))
+      AND EXISTS (SELECT 1 FROM json_each(ticket.value, '$.assignments') a WHERE a.value ->> '$.startedAt' IS NOT NULL)`)
+      .all(JSON.stringify(ids))
+    return new Map(rows.map(row => [String(row.id), String(row.title)]))
+  },
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}

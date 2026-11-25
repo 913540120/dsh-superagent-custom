@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from repository_state import (
     adopt_unused_source, assert_idle, check_pair, never_bound, prepare_state, project_settings,
@@ -95,9 +95,16 @@ def clone_repo(clone, slug):
     check_clone(clone, slug)
 
 
-def state_api():
-    req = Request("http://127.0.0.1:3082/orchestrator/api/state", headers={"x-orchestrator-request": "1"})
-    with build_opener(ProxyHandler({})).open(req, timeout=5) as response:
+class LocalResponse(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def state_api(port=3082, timeout=5):
+    if port != 3082 and not 39100 <= port <= 39999:
+        raise ValueError("Invalid project runtime port.")
+    req = Request(f"http://127.0.0.1:{port}/orchestrator/api/state", headers={"x-orchestrator-request": "1"})
+    with build_opener(ProxyHandler({}), LocalResponse()).open(req, timeout=timeout) as response:
         return json.load(response)
 
 

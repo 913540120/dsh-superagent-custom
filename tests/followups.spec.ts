@@ -11,6 +11,57 @@ const followup = (id: string, text: string, overrides: Record<string, unknown> =
   ...overrides })
 const notices = (host: Host) => host.relays(host.runtime.masterId).filter(item => item.kind === 'follow_up')
 
+it('resumes only the routed topic’s original ticket and worker session, including after completion and duplicate delivery', async () => {
+  h = await startRuntime()
+  const other = await h.acceptedTicket(feishu('10', '@bot existing independent task'))
+  const root = feishu('1', '@bot tftagent read the README')
+  root.ticketTopicRoot = root.id
+  h.runtime.receive(root)
+  await h.runtime.idle()
+  await expect(h.route({ kind: 'attach', trigger_id: root.id, ticket_id: other.ticket.id })).rejects.toThrow(/root of a routed topic/)
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  h.runtime.engine.followForContext(other.ticket.id, root.threads[0]!)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'README checked.' })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended?.outcome).toBe('completed')
+  const message = { ...followup('2', 'Which line was that?'), ticketTopicRoot: root.id }
+  expect(h.runtime.receive(message)).toBe('stored')
+  expect(h.runtime.receive(message)).toBe('duplicate')
+  await h.runtime.idle()
+  const resumed = h.runtime.store.tickets.get(ticket.id)!
+  expect(resumed.ended).toBeUndefined()
+  expect(resumed.assignments).toHaveLength(2)
+  expect(resumed.execution?.directory).toBe(ticket.execution?.directory)
+  expect(h.runtime.store.threads.get(THREAD)!.topicTicketId).toBe(ticket.id)
+  expect(h.runtime.store.triggers.disposition(message.id)?.fanout).toEqual([ticket.id])
+  const delivered = h.deliveries.mock.calls.map(([call]) => call)
+  expect(delivered.filter(call => call.sessionId === sessionId && call.text.includes(message.text))).toHaveLength(1)
+  expect(h.runtime.store.tickets.get(other.ticket.id)!.inputs.some(item => item.kind === 'trigger' && item.triggerId === message.id)).toBe(false)
+  expect(h.candidates()).not.toContain(message.id)
+  await expect(h.route({ kind: 'stop', trigger_id: message.id, ticket_id: other.ticket.id })).rejects.toThrow(/root of a routed topic/)
+})
+
+it('holds early routed replies for the root assessment and never creates a second ticket from a stopped topic', async () => {
+  h = await startRuntime()
+  const root = feishu('1', '@bot agentarts-sdk-python read package requirements')
+  root.ticketTopicRoot = root.id
+  const reply = { ...followup('2', 'Include the package name.', { mentions: [{ id: 'ou_bot' }] }), ticketTopicRoot: root.id }
+  await h.runtime.settings.pause(true, 'panel')
+  h.runtime.receive(root); h.runtime.receive(reply)
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.pump(); await h.runtime.idle()
+  expect(h.runtime.engine.candidate(root.id)?.triggers.map(trigger => trigger.id)).toEqual([root.id])
+  const { ticket } = await h.acceptedTicket(root)
+  expect(h.runtime.store.triggers.disposition(reply.id)?.fanout).toEqual([ticket.id])
+  expect(h.runtime.store.tickets.get(ticket.id)!.inputs.filter(item => item.kind === 'trigger' && item.triggerId === reply.id)).toHaveLength(1)
+  h.runtime.engine.stopTicket(ticket.id)
+  const afterStop = { ...followup('3', '@bot continue', { mentions: [{ id: 'ou_bot' }] }), ticketTopicRoot: root.id }
+  h.runtime.receive(afterStop); await h.runtime.idle()
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended?.by).toBe('human')
+  expect(h.runtime.store.triggers.disposition(afterStop.id)?.fanout).toEqual([])
+  await expect(h.route({ kind: 'accept', trigger_id: afterStop.id, title: 'New', worktree_name: 'new', acknowledgement: 'On it.' })).rejects.toThrow(/root of a routed topic/)
+  expect(h.runtime.store.tickets.list()).toHaveLength(1)
+})
+
 it('delivers a follow-up to the worker and tells the main Session with a card, without an Eval', async () => {
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))

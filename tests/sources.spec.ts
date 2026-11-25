@@ -3,8 +3,9 @@ import { Engine, MemoryRepositories, key, type Assessor, type Executor, type Thr
 import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, feishuTime, feishuTrigger, historyEvent }
   from '../src/sources/feishu.ts'
 import { KV } from '../src/kv.ts'
-import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
-import { refreshChatNames, runFeishu } from '../src/sources/feishu-loops.ts'
+import { apply as applyFeishu, pollThreads as pollFeishuThreads, routedFeishuKind } from '../src/sources/feishu.ts'
+import { SharedFeishuRouting } from '../src/sources/feishu-routing.ts'
+import { advanceSharedIntents, refreshChatNames, routeSharedEvent, runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
@@ -21,11 +22,256 @@ import { sourceContextOf, type SourceContextDeps } from '../src/app/source-conte
 import { SetupError, type SetupProblem } from '../src/setup.ts'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { openProjectRegistry } from './fixtures/project-registry.ts'
 import { join } from 'node:path'
 
 const MEMBER = 'ou_alice'
-function host(overrides: Partial<SourceContextDeps> = {}) {
-  const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
+it('routes an unnamed task, asks once in its own topic and recovers an unmentioned choice after the group cursor advanced', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-choices-'))
+  const chat = 'oc_shared', at = '2026-11-10T11:00:00Z', signal = new AbortController().signal
+  const route = new SharedFeishuRouting(join(dir, 'route.sqlite'), { chatId: chat, since: at, intentSince: at, projects: [
+    { repository: 'acme/widgets', allowedUsers: [MEMBER], intent: { description: '棋子与羁绊', signals: ['羁绊'] } },
+    { repository: 'acme/other', allowedUsers: [MEMBER], intent: { description: 'Python 身份凭据', signals: ['身份凭据'] } },
+  ] })
+  const root = (id: string, text: string) => feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: id, content: text,
+    sender_type: 'user', sender_id: MEMBER, create_time: at, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+  const clear = root('om_clear', '请查一下本赛季的羁绊'), ambiguous = root('om_unknown', '请核验权限分组的默认规则')
+  const reads = vi.spyOn(h.commands, 'lark')
+  vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+  try {
+    await routeSharedEvent(h.commands, route, clear)
+    await routeSharedEvent(h.commands, route, ambiguous)
+    const advisor = vi.fn(async () => '')
+    reads.mockResolvedValueOnce({ message_id: 'om_bot_reply' })
+    await advanceSharedIntents(h, route, signal, advisor)
+    expect(route.pending('acme/widgets').map(item => item.id)).toEqual([clear.id])
+    expect(route.pending('acme/other')).toEqual([])
+    const args = reads.mock.calls[0]![0]
+    expect(args).toEqual(['im', '+messages-reply', '--message-id', 'om_unknown', '--text', expect.stringContaining('acme/widgets、acme/other'),
+      '--reply-in-thread', '--idempotency-key', expect.any(String)])
+    await routeSharedEvent(h.commands, route, ambiguous)
+    await advanceSharedIntents(h, route, signal, advisor)
+    expect(reads).toHaveBeenCalledTimes(1)
+
+    const thread = 'omt_confirmed'
+    const historic = (message_id: string, text: string) => ({ message_id, thread_id: thread, chat_id: chat, create_time: '2026-11-10T11:01:00Z',
+      sender: { id: MEMBER, sender_type: 'user' }, body: { content: JSON.stringify({ text }) } })
+    reads.mockResolvedValueOnce({ items: [] })
+      .mockResolvedValueOnce({ items: [{ message_id: 'om_unknown', chat_id: chat, thread_id: thread }] })
+      .mockResolvedValueOnce({ items: [historic('om_choose', 'other'), historic('om_followup', '继续刚才的事情')] })
+    await backfillChat(h, chat, false, '2026-11-10T12:00:00Z', '2026-11-10T13:00:00Z', signal, undefined, route)
+    expect(JSON.parse(reads.mock.calls.at(-1)![0].at(-1)!)).toMatchObject({ container_id: thread, start_time: String(Date.parse(at) / 1000) })
+    expect(route.pending('acme/other').map(trigger => [trigger.id, trigger.ticketTopicRoot])).toEqual([
+      [ambiguous.id, ambiguous.id], [feishuTriggerId('om_followup'), ambiguous.id],
+    ])
+    expect(advisor).toHaveBeenCalledTimes(1)
+    expect(route.pendingQuestions()).toHaveLength(0)
+  } finally { route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+it('rotates unanswered topic history after a restart, retaining skipped and failed cursors and recovering a late choice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'feishu-choice-history-'))
+  const statePath = join(dir, 'state.sqlite'), routePath = join(dir, 'route.sqlite'), chat = 'oc_shared'
+  const at = '2026-01-10T10:00:00Z', previous = '2026-10-25T08:00:00Z'
+  const manifest = { chatId: chat, since: at, intentSince: at, projects: [{ repository: 'acme/widgets', allowedUsers: [MEMBER] }] }
+  let h = host({}, statePath), routing = new SharedFeishuRouting(routePath, manifest)
+  const roots = Array.from({ length: 17 }, (_, i) => 'om_root_' + String(i).padStart(2, '0'))
+  const thread = (root: string) => 'omt_' + root
+  const rounds = ['2026-11-20T13:00:00Z', '2026-11-20T13:01:00Z', '2026-11-20T13:02:00Z']
+  const late = roots[16]!, bad = roots[0]!
+  const scan = async (round: number) => {
+    const reads = new Map<string, string>()
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      const { container_id: id, start_time: from } = JSON.parse(args.at(-1)!) as { container_id: string; start_time: string }
+      reads.set(id, from)
+      if (id === thread(bad)) throw new Error('topic temporarily unavailable')
+      if (round === 2 && id === thread(late)) return { items: [{ message_id: 'om_late_choice', chat_id: chat,
+        thread_id: id, create_time: rounds[1], sender: { id: MEMBER, sender_type: 'user' }, body: { content: '{"text":"widgets"}' } }] }
+      return { items: [] }
+    })
+    const errors = await backfillChat(h, chat, false, rounds[Math.max(0, round - 1)]!, rounds[round]!, new AbortController().signal, undefined, routing)
+    expect(errors).toHaveLength(reads.has(thread(bad)) ? 1 : 0)
+    expect(lark.mock.calls.length).toBe(9) // One chat page, eight distinct pending topics, including failures.
+    lark.mockRestore()
+    return reads
+  }
+  try {
+    for (const root of roots) {
+      routing.route(feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: root, root_id: root, thread_id: thread(root),
+        content: '请读 README', sender_type: 'user', sender_id: MEMBER, create_time: at, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!)
+      routing.resolveIntent(root, null)
+      routing.ackQuestion(root, 'om_question_' + root, thread(root))
+    }
+    // A topic discovered through ordinary group history must still respect the shared clarification budget.
+    h.state.set(KV.feishu.topics(chat), Object.fromEntries(roots.map(root => [thread(root), rounds[0]!])))
+    h.state.set(KV.feishu.choices(chat), { [late]: previous })
+    const first = await scan(0)
+    expect([...first.keys()]).toEqual([chat, ...roots.slice(0, 8).map(thread)])
+    routing.close(); h.store.close()
+    h = host({}, statePath); routing = new SharedFeishuRouting(routePath, manifest)
+    const second = await scan(1)
+    expect([...second.keys()]).toEqual([chat, ...roots.slice(8, 16).map(thread)])
+    const third = await scan(2)
+    const seconds = (value: string) => String(Math.floor(Date.parse(value) / 1000))
+    expect(third.get(thread(late))).toBe(seconds(previous))
+    expect(third.get(thread(bad))).toBe(seconds(at))
+    expect(third.get(thread(roots[1]!))).toBe(seconds(cursorAt(rounds[0]!)))
+    expect(routing.pending('acme/widgets').map(item => item.meta.messageId)).toEqual([late])
+  } finally { routing.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+it('recovers a bot question sent before an ingress restart without sending it twice after platform deduplication expires', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-ask-retry-'))
+  const chat = 'oc_shared', since = '2026-01-01T00:00:00Z', signal = new AbortController().signal, path = join(dir, 'route.sqlite')
+  const manifest = { chatId: chat, since, intentSince: since, projects: [{ repository: 'acme/widgets', allowedUsers: [MEMBER] }] }
+  let route = new SharedFeishuRouting(path, manifest)
+  const reads = vi.spyOn(h.commands, 'lark')
+  vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+  try {
+    const root = feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: 'om_pending', content: '请检查文档',
+      create_time: since, sender_type: 'user', sender_id: MEMBER, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    route.route(root)
+    route.resolveIntent('om_pending', null)
+    expect(route.beginQuestion('om_pending')).toBe('first')
+    route.close()
+    route = new SharedFeishuRouting(path, manifest)
+    const thread = 'omt_pending'
+    reads.mockResolvedValueOnce({ items: [{ chat_id: chat, message_id: 'om_pending', thread_id: thread }] })
+      .mockResolvedValueOnce({ thread_id: thread, has_more: false, messages: [{ chat_id: chat, message_id: 'om_asked',
+        thread_id: thread, msg_type: 'text', create_time: since, sender: { id: 'ou_bot', sender_type: 'app' },
+        content: '这项任务要交给哪个项目？请在本话题回复一个仓库名。可选项目有 acme/widgets。' }] })
+    await advanceSharedIntents(h, route, signal)
+    expect(reads.mock.calls.some(([args]) => args.includes('+messages-reply'))).toBe(false)
+    expect(route.pendingQuestions()).toEqual([])
+    expect(route.unresolvedTopics()[0]?.threadId).toBe(thread)
+  } finally { route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+it('recovers the native root when an addressed reply naming another repository arrives before a thread-only root', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'feishu-native-'))
+  const chat = 'oc_shared', thread = 'omt_first'
+  const route = new SharedFeishuRouting(join(dir, 'routing.sqlite'), { chatId: chat, since: '2026-01-01T00:00:00Z',
+    projects: ['acme/widgets', 'acme/other'].map(repository => ({ repository, allowedUsers: [MEMBER] })) })
+  const event = (message: string, text: string) => feishuTrigger({ message_id: message, chat_id: chat, chat_type: 'group',
+    create_time: String(Date.now()), sender_id: MEMBER, sender_type: 'user', content: text, mentions: [{ id: 'ou_bot' }],
+    thread_id: thread }, 'ou_bot', 'cli_bot')!
+  const root = event('om_original', 'widgets README'), follow = event('om_follow', 'other: 继续这个话题')
+  const native = (message: string) => ({ message_id: message, chat_id: chat, thread_id: thread })
+  const reads = vi.spyOn(h.commands, 'lark')
+  try {
+    reads.mockResolvedValueOnce({ items: [{ ...native('om_follow'), root_id: 'om_original' }] })
+    await routeSharedEvent(h.commands, route, follow)
+    expect(route.pending('acme/other')).toEqual([])
+    reads.mockResolvedValueOnce({ items: [native('om_original')] }).mockResolvedValueOnce({ items: [{ ...native('om_original'), thread_id: 'omt_unrelated' }] })
+    await expect(routeSharedEvent(h.commands, route, root)).rejects.toThrow('native topic root')
+    expect(route.pending('acme/widgets')).toEqual([])
+    reads.mockResolvedValueOnce({ items: [native('om_original')] })
+      .mockResolvedValueOnce({ items: [{ ...native('om_original'), thread_message_position: '-1' }] })
+    const replay = { ...root, meta: { ...root.meta, threadId: undefined } }
+    await routeSharedEvent(h.commands, route, replay)
+    expect(route.pending('acme/widgets').map(t => t.id)).toEqual([root.id, follow.id])
+    expect(route.pending('acme/other')).toEqual([])
+    expect(JSON.parse(reads.mock.calls.at(-1)![0].at(-1)!)).toMatchObject({ container_id_type: 'thread', container_id: thread,
+      sort_type: 'ByCreateTimeAsc', page_size: 1 })
+  } finally {
+    route.close(); h.store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+it('dispatches central history through the satellite inbox and restricts admissions, reads and outbound replies by project', async () => {
+  const h = host()
+  const dir = mkdtempSync(join(tmpdir(), 'feishu-routing-'))
+  const stop = new AbortController()
+  const chat = 'oc_shared', since = '2026-01-01T00:00:00Z'
+  const route = new SharedFeishuRouting(join(dir, 'route.sqlite'), { chatId: chat, since, projects:
+    ['acme/widgets', 'acme/other'].map(repository => ({ repository, allowedUsers: [MEMBER, 'ou_removed'] })) })
+  const kind = routedFeishuKind(route, () => h.deployment.repository)
+  const config = kind.schema.parse({ chats: [{ chatId: 'oc_dedicated', listen: 'mentions' }], directMessages: false })
+  const receive = vi.fn(() => 'stored' as const)
+  let worker: Promise<void> | undefined
+  try {
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    vi.stubEnv('DSH_SUPERAGENT_FEISHU_INGRESS', 'off')
+    const history = ['widgets', 'other', 'removed'].map((part, idx) => ({
+      message_id: 'om_' + part, chat_id: chat, create_time: String(Date.parse(since) + 1000 + idx),
+      sender: { id: idx === 2 ? 'ou_removed' : MEMBER, sender_type: 'user' },
+      body: { content: JSON.stringify({ text: idx === 2 ? 'widgets README' : part + ' README' }) },
+      mentions: [{ id: 'ou_bot' }],
+    }))
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const reads = vi.spyOn(h.commands, 'lark').mockResolvedValue({ items: history, has_more: false })
+    await backfillChat(h, chat, false, since, new Date().toISOString(), stop.signal, undefined, route)
+    expect(reads).toHaveBeenCalledTimes(1)
+    expect(h.receive).not.toHaveBeenCalled()
+    const [own] = route.pending('acme/widgets'), [other] = route.pending('acme/other')
+    expect(kind.scope!(own!, config).listened).toBe(true)
+    expect(kind.scope!(other!, config).listened).toBe(false)
+    expect(kind.threadContext!.available!(other!, config)).toBe(false)
+    expect(kind.channel!.allowed!(own!.channel!.address, config)).toBe(true)
+    expect(kind.channel!.allowed!(other!.channel!.address, config)).toBe(false)
+    worker = runFeishu({ ...h, receive }, stop.signal, route)
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1))
+    expect(receive.mock.calls[0]).toEqual([own])
+    expect(route.pending('acme/widgets')).toEqual([])
+    const receipts = new DatabaseSync(join(dir, 'route.sqlite'), { readOnly: true })
+    try {
+      expect(receipts.prepare("SELECT rejection,payload FROM feishu_message WHERE messageId='om_removed'").get())
+        .toMatchObject({ rejection: 'project_allowlist', payload: null })
+    } finally { receipts.close() }
+    expect(route.pending('acme/other')).toEqual([other])
+    expect(reads).toHaveBeenCalledTimes(1)
+  } finally {
+    stop.abort()
+    await worker
+    route.close()
+    h.store.close()
+    rmSync(dir, { recursive: true, force: true })
+    vi.unstubAllEnvs()
+  }
+})
+it('starts shared delivery after onboarding an already-running satellite and only recovers newly authorized dedicated history', async () => {
+  const h = host(), dir = mkdtempSync(join(tmpdir(), 'late-registration-'))
+  const chat = 'oc_shared', own = 'acme/widgets', since = '2026-01-02T00:00:00Z', stop = new AbortController()
+  const path = join(dir, 'registry.sqlite'), registry = openProjectRegistry(path)
+  const routing = new SharedFeishuRouting(join(dir, 'messages.sqlite'), {
+    chatId: chat, since, projects: [{ repository: 'acme/other', allowedUsers: [MEMBER] }],
+  }, path)
+  const receive = vi.fn(async (_trigger: Trigger) => 'stored' as const)
+  const context = { ...h, receive }
+  let worker: Promise<void> | undefined
+  try {
+    vi.stubEnv('DSH_SUPERAGENT_FEISHU_INGRESS', 'off')
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    worker = runFeishu(context, stop.signal, routing)
+    await vi.waitFor(() => expect(h.health.feishu?.code).toBe('feishuIngressOff'))
+    registry.prepare('INSERT INTO projectRouting VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(own, chat, '组件开发', '["组件开发"]', JSON.stringify([MEMBER]), null, since, JSON.stringify({ [MEMBER]: since }), null, 'a')
+    const trigger = feishuTrigger({ chat_id: chat, chat_type: 'group', message_id: 'om_hot', content: '项目：widgets 帮我查代码',
+      sender_type: 'user', sender_id: MEMBER, create_time: since, mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    routing.route(trigger)
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1), { timeout: 3500 })
+    expect(receive.mock.calls[0]![0].ticketTopicRoot).toBe(trigger.id)
+    expect(routing.pending(own)).toEqual([])
+    registry.prepare('UPDATE projectRouting SET dedicatedChatId=?, dedicatedSince=?, revision=?').run('oc_new', since, 'b')
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const reads = vi.spyOn(h.commands, 'lark').mockResolvedValue({ has_more: false, items: [-1, 1].map(seconds => ({
+      message_id: seconds > 0 ? 'om_recent' : 'om_stale', chat_id: 'oc_new', create_time: String(Date.parse(since) + seconds * 1000),
+      sender: { id: MEMBER, sender_type: 'user' }, body: { content: '{"text":"请检查当前仓库"}' }, mentions: [{ id: 'ou_bot' }],
+    })) })
+    await backfillChat(context, 'oc_team', false, since, since, stop.signal, undefined, routing)
+    expect(reads).not.toHaveBeenCalled()
+    await backfillChat(context, 'oc_new', false, since, since, stop.signal, undefined, routing)
+    expect(receive.mock.calls.map(([trigger]) => trigger.meta.messageId)).toEqual(['om_hot', 'om_recent'])
+  } finally {
+    stop.abort()
+    await worker
+    routing.close()
+    registry.close()
+    h.store.close()
+    rmSync(dir, { recursive: true, force: true })
+    vi.unstubAllEnvs()
+  }
+})
+function host(overrides: Partial<SourceContextDeps> = {}, path = join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite')) {
+  const store = new Store(path)
   const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })
   store.saveSettings(settings)
   const board = new HealthBoard()
@@ -90,6 +336,21 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
 }
 const bare = (reads: string[]) => reads.map(path => path.split('?')[0])
 describe('feishu source', () => {
+  it('keeps the Feishu source and history cursors when another instance owns ingress', async () => {
+    vi.stubEnv('DSH_SUPERAGENT_FEISHU_INGRESS', 'off')
+    const h = host()
+    try {
+      const cursor = KV.feishu.history('oc_team')
+      h.state.set(cursor, '2026-09-01T00:00:00Z')
+      const read = vi.spyOn(h.commands, 'withSignal')
+      await runFeishu(h, new AbortController().signal)
+      expect(h.sources.instance('feishu')?.enabled).toBe(true)
+      expect(h.health).toMatchObject({ feishu: { state: 'paused', code: 'feishuIngressOff' }, history: { code: 'feishuIngressOff' } })
+      expect(h.state.get(cursor)).toBe('2026-09-01T00:00:00Z')
+      expect(read).not.toHaveBeenCalled()
+      expect(h.receive).not.toHaveBeenCalled()
+    } finally { h.store.close(); vi.unstubAllEnvs() }
+  })
   it('registers its kind without a bot, and names on its health what setup still needs', async () => {
     const run = async (overrides: Partial<SourceContextDeps>) => {
       // The fixture's registry already holds the kind; this one starts empty so the plugin's registration shows.

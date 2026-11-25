@@ -103,6 +103,19 @@ export async function untilQuiet(ctx: Context, agent: Agent, signal: AbortSignal
   }
 }
 
+/** The session can disappear from the agent registry before its shell jobs do. */
+export async function sessionQuiet(ctx: Context, sessionId: string, agent: Agent | undefined, signal: AbortSignal): Promise<boolean> {
+  if (agent) return untilQuiet(ctx, agent, signal)
+  await jobsEnd(ctx, sessionId, signal)
+  const children = await subagentsOf(ctx)?.listChildren(sessionId) ?? []
+  for (const child of children) {
+    const live = ctx.agents.get(child.id as SessionId)
+    if (live && !await untilQuiet(ctx, live, signal)) return false
+    if (runningJobs(ctx, child.id).length) return false
+  }
+  return !signal.aborted && !runningJobs(ctx, sessionId).length && ctx.agents.get(sessionId as SessionId)?.status !== 'running'
+}
+
 /**
  * Kill the shell jobs the Session owns, but those in `except`, collecting each end so the worker is not woken to hear of it.
  * One failure stops none other.
@@ -156,10 +169,10 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
  * Stop what a worker runs in the background once its Assignment ends: kill its shell jobs and release its subagents (see
  * `stopSubagents`). A Session not loaded has no subagent at work. One failure stops nothing else.
  */
-export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false): Promise<void> {
+export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false,
+  agent = ctx.agents.get(sessionId as SessionId)): Promise<void> {
   const failures: unknown[] = []
   await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
-  const agent = ctx.agents.get(sessionId as SessionId)
   if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
   if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
 }

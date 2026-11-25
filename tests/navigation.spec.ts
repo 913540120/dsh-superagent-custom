@@ -7,7 +7,7 @@ import { initialLocation, parseRoute, remember, setupPage } from '../src/client/
 const id = 'orchestrator-test' as SessionId
 function fixture(ready = false) {
   const pending = Promise.withResolvers<void>()
-  const state = { phase: ready ? 'ready' : 'pending', byId: ready ? { [id]: {} } : {} as Record<string, object> }
+  const state = { phase: ready ? 'ready' : 'pending', ids: ready ? [id] : [], byId: { [id]: {} } }
   const refresh = vi.fn(async () => { await pending.promise })
   // Navigation reads only catalog readiness and membership, not summary fields.
   const sessions = { list: { getSnapshot: () => state }, refresh } as unknown as Pick<ISessions, 'list' | 'refresh'>
@@ -17,7 +17,7 @@ it('waits for initial catalog hydration before opening the linked master', async
   const { sessions, pending, state } = fixture(); const open = vi.fn()
   const navigation = openKnownSession(sessions, id, open, new AbortController().signal)
   expect(open).not.toHaveBeenCalled()
-  state.phase = 'ready'; state.byId[id] = {}; pending.resolve()
+  state.phase = 'ready'; state.ids.push(id); pending.resolve()
   await expect(navigation).resolves.toBe(true)
   expect(open).toHaveBeenCalledExactlyOnceWith(id)
 })
@@ -36,7 +36,7 @@ it('reports unavailable targets without calling the throwing Session selector', 
 it('does not navigate after the panel unmounts or a newer request supersedes it', async () => {
   const { sessions, pending, state } = fixture(); const open = vi.fn(); const controller = new AbortController()
   const navigation = openKnownSession(sessions, id, open, controller.signal)
-  controller.abort(); state.phase = 'ready'; state.byId[id] = {}; pending.resolve()
+  controller.abort(); state.phase = 'ready'; state.ids.push(id); pending.resolve()
   await expect(navigation).resolves.toBe(false); expect(open).not.toHaveBeenCalled()
 })
 it('reopens the page this tab showed last, and the overview for a route that no longer exists', () => {

@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { expect, vi } from 'vitest'
-import { App } from '../../src/client/app.tsx'
+import { App, type AppProps } from '../../src/client/app.tsx'
 import { usePageForm } from '../../src/client/deployment.tsx'
 import { zh } from '../../src/client/locales.ts'
 import type { T } from '../../src/client/text.ts'
@@ -15,8 +15,9 @@ export const translator = (dictionary: Record<string, string>): T => ((key: stri
   const template = dictionary[key] ?? key
   return params ? template.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match) : template
 }) as T
-function Panel({ t }: { t: T }) {
-  return <App t={t} openSession={async id => { server.opened.push(id) }} deploymentForm={usePageForm(server.form)} />
+type SidebarRegistration = Pick<AppProps, 'registerWorkspaceSidebar'>
+function Panel({ t, ...sidebar }: { t: T } & SidebarRegistration) {
+  return <App t={t} {...sidebar} openSession={async id => { server.opened.push(id) }} deploymentForm={usePageForm(server.form)} />
 }
 let root: Root | undefined
 let container: HTMLElement | undefined
@@ -35,10 +36,10 @@ export async function settle() {
   })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
-export async function mount(dictionary: Record<string, string> = zh) {
+export async function mount(dictionary: Record<string, string> = zh, sidebar: SidebarRegistration = {}) {
   container = document.createElement('div'); document.body.append(container)
   root = createRoot(container)
-  await act(async () => { root!.render(<Panel t={translator(dictionary)} />) })
+  await act(async () => { root!.render(<Panel t={translator(dictionary)} {...sidebar} />) })
   await settle()
 }
 export async function remount(dictionary: Record<string, string> = zh) { unmount(); await mount(dictionary) }

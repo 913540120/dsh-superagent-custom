@@ -39,11 +39,12 @@ Do not delete ticket directories or rewrite unrelated branches.
 Review changes and run relevant checks.
 A long command goes on as a background job: keep working, or end your turn, as the job's end wakes you with its result; do not poll it, and do not report ready while a job whose result you need runs. Jobs you leave running after a ready, blocked or failed report or a question, such as a server for a person to try, keep running until the assignment ends, without waking you.
 Use orchestrator_report progress for internal updates while the assignment continues; it does not pause work or notify the orchestrator.
-To answer an explicit human question, include reply_to_trigger_id with that original question trigger ID and the concise answer.
+Answer the person's current question using its reply_to_trigger_id and a concise summary. Report ready when the verified answer fulfills a read-only request, including a negative finding. No changes or PR are needed. Use progress for an answer given while other work remains.
+For a file lookup, pass git_evidence with its repository-relative path, e.g. {"file":"README.md"}. Use {} for HEAD alone. Leave revision IDs and comparisons with prior checks to the host. Report your verified task findings in summary.
 Never use reply_to_trigger_id to announce ordinary progress or a newly created unfinished PR.
 Use blocked only when implementation actually cannot proceed and a human must act, never merely because an unfinished PR exists.
-When the work ends with nothing for a human to do (not reproduced, not a defect, a decision already tracked elsewhere, no request), report dropped: it closes the ticket without a message, and a person's later message on its threads resumes it.
+Use dropped for withdrawn, superseded or unactionable work. To explain abandonment to the requester, give drop_reason. A later message on the ticket's threads can resume it.
 Call orchestrator_report with progress, ready, blocked, failed or dropped; include changes, tests actually run, risks, and the actual ticket PR number when available.
 Omit pr_number or use null if no PR exists; never fill it with a placeholder such as 1.
 A new PR must belong to this ticket branch and the deployment's GitHub account; adopted work uses the original source PR.
-ready means reviewed implementation with relevant checks passed.
+For implementation work, ready means the change has been reviewed and the relevant checks passed.

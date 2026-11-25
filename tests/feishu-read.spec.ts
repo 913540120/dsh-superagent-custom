@@ -7,6 +7,18 @@ const commands = new Commands(() => testDeployment(), {}, new AbortController().
 const event: FeishuRef = { triggerId: 'source', chatId: 'oc_chat', messageId: 'om_source' }
 const source = { message_id: 'om_source', chat_id: 'oc_chat', parent_id: 'om_parent', root_id: 'om_root', thread_id: 'omt_thread' }
 const message = { message_id: 'om_root', chat_id: 'oc_chat', msg_type: 'merge_forward', content: '<forwarded_messages>Earlier discussion ![Image](img_one)</forwarded_messages>', sender: { id: 'ou_user', name: 'User', sender_type: 'user' }, create_time: '2026-09-11 12:00' }
+it('keeps shared-topic reads within the bound topic, including before Feishu creates its thread', async () => {
+  const ref = { ...event, sharedRoot: 'om_root' }
+  const lark = vi.spyOn(commands, 'lark')
+  expect(feishuReferences(ref)).not.toHaveProperty('around')
+  expect(await feishuRead(commands, ref, 'feishu/source/around', 20)).toMatchObject({ status: 'topic_only', messages: [] })
+  expect(lark).not.toHaveBeenCalled()
+  lark.mockResolvedValueOnce({ items: [source] }).mockResolvedValueOnce({ thread_id: 'omt_thread', has_more: false,
+    messages: [{ ...message, message_id: 'om_unrelated', root_id: 'om_other' }] })
+  await expect(feishuRead(commands, ref, 'feishu/source/thread', 20)).rejects.toThrow('outside the source thread')
+  lark.mockResolvedValueOnce({ items: [source] }).mockResolvedValueOnce({ messages: [{ ...message, message_id: 'om_parent', root_id: 'om_other' }] })
+  await expect(feishuRead(commands, ref, 'feishu/source/parent', 20)).rejects.toThrow('outside the bound topic')
+})
 afterEach(() => vi.restoreAllMocks())
 it('resolves legacy source metadata and reads merged forwards without embedding automatic thread expansion', async () => {
   const lark = vi.spyOn(commands, 'lark').mockResolvedValueOnce({ items: [source] }).mockResolvedValueOnce({ messages: [{ ...message, thread_replies: [{ content: 'Automatic expansion omitted' }] }] })

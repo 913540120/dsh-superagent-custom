@@ -87,6 +87,8 @@ type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
   projects?: ApiResponse<'GET projects'>
   chats?: ApiResponse<'GET projects/chats'>['chats']
+  projectReceipts?: Record<string, ApiResponse<'GET projects/:id/receipts'>['receipts']>
+  projectWorkspaces?: (projectId: string, offset: number) => ApiResponse<'GET project-workspaces'> | Promise<ApiResponse<'GET project-workspaces'>>
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
@@ -95,7 +97,7 @@ export interface PanelServer {
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
-  requests: { path: string; method: string; body?: unknown }[]
+  requests: { path: string; method: string; body?: unknown; projectId?: string }[]
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
   misuse: string[]
   queued: Set<string>
@@ -284,7 +286,7 @@ class Refusal { constructor(readonly status: 400 | 404 | 409 | 500, readonly bod
 const refuse = (status: Refusal['status'], error: string, more: Record<string, unknown> = {}) => new Refusal(status, { error, ...more })
 type Query<K extends keyof Api> = Api[K] extends { query?: infer Q } ? keyof NonNullable<Q> & string : never
 type Body<K extends keyof Api> = Api[K] extends { body: infer B } ? B : undefined
-interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K> }
+interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K>; projectId: string | null }
 type Answer<K extends keyof Api> = ApiResponse<K> | Refusal
 type Route<K extends keyof Api> = { query?: readonly Query<K>[]; answer: (request: Request<K>) => Answer<K> | Promise<Answer<K>> }
   & (Api[K] extends { body: unknown } ? { body: true } : { body?: never })
@@ -296,11 +298,39 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET projects': { answer: () => server.projects ?? refuse(404, 'Unavailable') },
   'GET projects/chats': { answer: () => ({ chats: server.chats ?? [] }) },
+  'GET project-workspaces': { query: ['offset', 'limit'], answer: ({ projectId, query }) =>
+    server.projectWorkspaces?.(projectId ?? '', Number(query.offset ?? 0)) ?? { items: [], next_offset: null } },
+  'GET projects/:id/receipts': { answer: ({ params }) => ({ receipts: server.projectReceipts?.[params.id] ?? [] }) },
   'POST projects/register': { body: true, answer: ({ body }) => {
     const chat = server.chats?.find(item => item.chatId === body.chatId)
     if (!chat || !server.projects) return refuse(400, 'Chat not found')
-    const project = { ...chat, repository: body.repository, repositoryId: String(server.projects.projects.length + 1) }
+    const project = { ...chat, repository: body.repository, repositoryId: String(server.projects.projects.length + 1),
+      ...server.projects.mode === 'parallel' ? { runtime: { status: 'offline' as const, primary: false, port: null, paused: null } } : {} }
     server.projects.projects.push(project)
+    return { project }
+  } },
+  'POST projects/configure': { body: true, answer: ({ body }) => {
+    const list = server.projects
+    if (!list) return refuse(404, 'Unavailable')
+    const existing = list.projects.find(row => row.repository === body.repository)
+    if (body.revision !== (existing?.routingRevision ?? null)) return refuse(409, 'Configuration changed')
+    const chat = server.chats?.find(row => row.chatId === body.chatId)
+    if (body.chatId && !chat) return refuse(400, 'Chat not found')
+    const availableUsers = existing?.availableUsers ?? list.sharedFeishu?.allowedUsers ?? []
+    const project = {
+      repository: body.repository, repositoryId: existing?.repositoryId ?? String(list.projects.length + 1),
+      chatId: chat?.chatId ?? null, chatName: chat?.chatName ?? null,
+      routingRevision: `${body.revision ?? 'new'}-saved`, availableUsers,
+      runtime: existing?.runtime ?? { status: 'offline' as const, primary: false, port: null, paused: null },
+      shared: body.shared ? { ...body.shared,
+        effectiveUsers: body.shared.allowedUsers.filter(id => availableUsers.some(user => user.id === id)),
+        status: existing?.runtime?.status === 'online' ? 'active' as const : 'pending' as const } : null,
+    }
+    list.projects = [...list.projects.filter(row => row !== existing), project]
+    if (list.sharedFeishu) {
+      list.sharedFeishu.repositories = list.sharedFeishu.repositories.filter(repository => repository !== project.repository)
+      if (project.shared) list.sharedFeishu.repositories.push(project.repository)
+    }
     return { project }
   } },
   'POST projects/switch': { body: true, answer: ({ body }) => {
@@ -309,6 +339,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.projects.operation = operation
     return { operation }
   } },
+  'POST projects/enable': { body: true, answer: ({ body }) => {
+    const project = server.projects?.projects.find(item => item.repository === body.repository)
+    if (!project?.runtime) return refuse(404, 'Unknown project')
+    project.runtime.status = 'starting'
+    return { operation: { id: 'enable-123', repository: body.repository, status: 'running' } }
+  } },
+  'GET sessions/:id/history': { query: ['before'], answer: ({ params }) => ({
+    entries: [{ index: 0, role: 'assistant', text: `Saved transcript of ${params.id}` }], before: null,
+  }) },
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
@@ -428,14 +467,14 @@ function match(method: string, segments: string[]) {
   }
   return undefined
 }
-async function run<K extends keyof Api>(key: K, params: Record<string, string>, query: URLSearchParams, body: unknown): Promise<Answer<K>> {
+async function run<K extends keyof Api>(key: K, params: Record<string, string>, query: URLSearchParams, body: unknown, projectId: string | null): Promise<Answer<K>> {
   const route: Route<K> = ROUTES[key]
   const read: readonly string[] = route.query ?? []
   for (const name of query.keys()) if (!read.includes(name)) server.misuse.push(`${key} with the query parameter ${name}`)
   if ((body !== undefined) !== !!route.body) server.misuse.push(`${key} ${body === undefined ? 'without' : 'with'} a body`)
   const values: Partial<Record<Query<K>, string>> = {}
   for (const name of route.query ?? []) { const value = query.get(name); if (value !== null) values[name] = value }
-  return route.answer({ params: params as RouteParams<K>, query: values, body: body as Body<K> })
+  return route.answer({ params: params as RouteParams<K>, query: values, body: body as Body<K>, projectId })
 }
 /**
  * Response wrapper that increments `server.pending` when constructed and decrements it when `.text()` is consumed.
@@ -457,10 +496,12 @@ export function usePanelServer(cleanup: () => void) {
       const path = address.pathname.replace('/orchestrator/api/', '')
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
-      server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
+      const projectId = new Headers(init?.headers).get('x-orchestrator-project')
+      server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...projectId ? { projectId } : {},
+        ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
-      const answer = await run(route.key, route.params, address.searchParams, body)
+      const answer = await run(route.key, route.params, address.searchParams, body, projectId)
       return answer instanceof Refusal ? new Reply(answer.body, answer.status) : new Reply(answer, 200)
     }))
   })

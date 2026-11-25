@@ -25,6 +25,8 @@ export interface Trigger {
   source: string
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[]
+  /** For an explicitly routed, single-ticket topic, the Source supplies the stable Trigger ID of its root message. */
+  ticketTopicRoot?: string
   actor: ActorRef
   /** Source-declared: the event was written by a person rather than a bot, CI, or this agent. */
   human: boolean
@@ -162,6 +164,8 @@ export interface Thread {
   lastAt?: string
   /** Tickets subscribed to this thread; live ones receive every trigger as context through fan-out. */
   subscriptions: string[]
+  /** First ticket that accepted or was assigned this routed topic's root. Other subscriptions do not take its replies. */
+  topicTicketId?: string
   /**
    * The subscribed tickets whose Executor follows the thread for read-only context, such as an Issue or another pull request
    * it found: its messages reach them, but grant nothing, and a person's message there resumes none of them that ended.
@@ -222,7 +226,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; gitEvidence?: GitReportEvidence }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -312,6 +316,14 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+/** Commit identifiers read by the host from the ticket worktree when it received the report. */
+export interface GitReportEvidence {
+  head: string | null
+  file?: { path: string; lastCommit: string | null }
+  /** Older host-verified reports predate the explicit worktree and comparison fields. */
+  worktree?: { repository: string; directory: string }
+  comparison?: { status: 'unavailable' } | { status: 'unchanged' | 'changed'; previousHead: string }
+}
 export interface Execution { name: string; directory: string; assignment: string }
 
 /** Whether a ticket is open: it has not ended. */

@@ -1,5 +1,8 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -8,6 +11,7 @@ import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { gitEnv } from './fixtures/git.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -15,6 +19,253 @@ afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
+
+const runCommand = Commands.prototype.run
+function useRealTicketGit(cwd: string) {
+  const env = gitEnv({ GIT_CONFIG_GLOBAL: join(h.directory, 'test.gitconfig'), GIT_CONFIG_NOSYSTEM: '1' })
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args],
+    { cwd, env, encoding: 'utf8' }).trim()
+  git('init', '--quiet', '--template=')
+  const commands = new Commands(() => h.runtime.deployment, env, new AbortController().signal)
+  vi.mocked(Commands.prototype.git).mockImplementation(async (args, directory) => {
+    expect(directory).toBe(cwd)
+    return runCommand.call(commands, 'git', args, directory)
+  })
+  return git
+}
+
+it('completes a verified README answer and shows both Git revisions from the ticket worktree', async () => {
+  const { ticket, sessionId, trigger } = await h.acceptedTicket(feishu('1', '@bot What is the first line of README.md?'))
+  const cwd = ticket.execution!.directory
+  const git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# SDK\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Add SDK README')
+  const lastCommit = git('rev-parse', 'HEAD')
+  mkdirSync(join(cwd, 'docs'))
+  writeFileSync(join(cwd, 'docs', 'index.md'), 'Index\n')
+  git('add', 'docs')
+  git('commit', '--quiet', '-m', 'Add docs directory')
+  const head = git('rev-parse', 'HEAD')
+  expect(lastCommit).not.toBe(head)
+
+  const report = { state: 'ready', summary: 'The first line of README.md is # SDK.', reply_to_trigger_id: trigger.id }
+  await expect(h.runTool(sessionId, 'orchestrator_report', { ...report, state: 'dropped' })).rejects.toThrow(/ready/i)
+  for (const file of ['docs', '../README.md']) {
+    await expect(h.runTool(sessionId, 'orchestrator_report', { ...report, git_evidence: { file } })).rejects.toThrow()
+  }
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toBeUndefined()
+
+  writeFileSync(join(cwd, 'draft.md'), '# Draft\n')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Found a local draft.',
+    git_evidence: { file: 'draft.md' } })
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toMatchObject({
+    gitEvidence: { head, file: { path: 'draft.md', lastCommit: null } },
+  })
+  await h.runTool(sessionId, 'orchestrator_report', { ...report, git_evidence: { file: 'README.md' } })
+  const { body } = await h.api('GET', 'tickets/' + ticket.id)
+  expect(body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [{ report: {
+    state: 'ready', gitEvidence: { head, file: { path: 'README.md', lastCommit } },
+  } }] })
+  const summary = h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report!.summary
+  expect(summary).toContain(report.summary)
+  expect(summary).toContain('Git HEAD: ' + head)
+  expect(summary).toContain('File last commit (README.md): ' + lastCommit)
+}, 30_000)
+
+async function followUp(root: ReturnType<typeof feishu>, id: string) {
+  const trigger = feishu(id, 'Please recheck the same file.', { root_id: root.meta.messageId, mentions: [] })
+  trigger.ticketTopicRoot = root.id
+  await h.runtime.receive(trigger)
+  await h.runtime.idle()
+  return trigger
+}
+
+it('keeps a file quotation and an independent no-change finding in a verified read-only report', async () => {
+  const { ticket, sessionId, trigger } = await h.acceptedTicket(feishu('1', '@bot Check the README heading and dependency changes.'))
+  const cwd = ticket.execution!.directory, git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# HEAD has changed\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Document HEAD comparisons')
+  const finding = 'README 第一行：\n> # HEAD has changed\nDependency review result:\nNo changes'
+  const report = { state: 'ready', summary: finding, reply_to_trigger_id: trigger.id, git_evidence: { file: 'README.md' } }
+  await expect(h.runTool(sessionId, 'orchestrator_report', { ...report, summary: finding + '\nHEAD has advanced.' })).rejects.toThrow()
+  await h.runTool(sessionId, 'orchestrator_report', report)
+  const saved = h.runtime.store.tickets.get(ticket.id)!
+  expect(saved.ended?.outcome).toBe('completed')
+  expect(saved.assignments[0]!.report!.summary).toContain(finding)
+  expect(saved.assignments[0]!.report!.gitEvidence?.comparison).toEqual({ status: 'unavailable' })
+}, 30_000)
+
+it('compares verified HEADs across assignments and prevents hand-written history in Q4-93 summaries', async () => {
+  const root = feishu('1', '@bot Please read the SDK README.')
+  root.ticketTopicRoot = root.id
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  const cwd = ticket.execution!.directory, git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# SDK\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Add SDK README')
+  const fileCommit = git('rev-parse', 'HEAD')
+  git('commit', '--quiet', '--allow-empty', '-m', 'Bump package version')
+  const previousHead = git('rev-parse', 'HEAD')
+  const finding = 'README.md 第一行是 # SDK。'
+  const result = { state: 'ready', summary: finding, git_evidence: { file: 'README.md' } }
+  const report = (args: Record<string, unknown>) => h.runTool(sessionId, 'orchestrator_report', args)
+  await report({ ...result, reply_to_trigger_id: root.id })
+
+  // Persist exactly the old host-evidence shape from the SDK worker's prior release.
+  const legacy = h.runtime.store.tickets.get(ticket.id)!
+  const first = legacy.assignments[0]!.report!
+  first.gitEvidence = { head: previousHead, file: { path: 'README.md', lastCommit: fileCommit } }
+  h.runtime.store.tickets.save(legacy)
+  const second = await followUp(root, '2')
+  for (const args of [
+    { ...result, summary: finding + ' 说明：HEAD 自上次答复后已前进到版本号提交，但 README.md 内容未变。' },
+    { state: 'ready', summary: 'HEAD has advanced since the last check.' },
+    { state: 'ready', summary: finding + '\nGit HEAD comparison: changed' },
+    { state: 'ready', summary: 'The checkout revision is unchanged since the previous report.' },
+    { state: 'ready', summary: 'HEAD now points to a newer commit.' },
+    { state: 'ready', summary: `HEAD 从 ${fileCommit.slice(0, 7)} 更新到 ${previousHead.slice(0, 7)}。` },
+  ]) {
+    await expect(report({ ...args, reply_to_trigger_id: second.id })).rejects.toThrow()
+  }
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
+  await report({ ...result, reply_to_trigger_id: second.id })
+  const repeated = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+  expect(repeated.gitEvidence).toMatchObject({ head: previousHead,
+    comparison: { status: 'unchanged', previousHead }, file: { path: 'README.md', lastCommit: fileCommit } })
+  expect(repeated.summary).toContain('Git HEAD comparison: unchanged')
+  expect(repeated.summary).not.toMatch(/前进|advanced/i)
+
+  const third = await followUp(root, '3')
+  // Going back to an older commit is a change too. A same-round observation cannot become the prior-round baseline.
+  git('switch', '--quiet', '--detach', fileCommit)
+  const ordinaryFindings = [
+    'Verified the current HEAD and the last commit touching README.md.',
+    'Changed the head of the linked list.',
+    'HEAD 的处理逻辑已变。',
+    'The HTTP HEAD request changed.',
+    'git diff HEAD showed changes.',
+    'README.md 第一行是 `# HEAD has changed`。',
+  ].join('\n')
+  await report({ state: 'progress', summary: ordinaryFindings, git_evidence: {} })
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.summary).toContain(ordinaryFindings)
+  await report({ ...result, reply_to_trigger_id: third.id })
+  const { body } = await h.api('GET', 'tickets/' + ticket.id)
+  const changed = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+  expect(body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [{}, {}, { report: {
+    state: 'ready', gitEvidence: { head: fileCommit, comparison: { status: 'changed', previousHead } }, summary: changed.summary,
+  } }] })
+  expect(changed.summary).toContain(`Git HEAD comparison: changed (${previousHead} -> ${fileCommit})`)
+  expect(changed.summary).not.toMatch(/前进|advanced|fast.forward/i)
+}, 30_000)
+
+it('cannot substitute another ticket, an older observation, file history or a prose SHA for the preceding verified HEAD', async () => {
+  const other = await h.acceptedTicket(feishu('10', '@bot Read the other project.'))
+  const otherGit = useRealTicketGit(other.ticket.execution!.directory)
+  otherGit('commit', '--quiet', '--allow-empty', '-m', 'Other project')
+  await h.runTool(other.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Checked.', git_evidence: {} })
+
+  const root = feishu('20', '@bot Read README.md in this project.')
+  root.ticketTopicRoot = root.id
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  const git = useRealTicketGit(ticket.execution!.directory)
+  git('commit', '--quiet', '--allow-empty', '-m', 'This project')
+  const head = git('rev-parse', 'HEAD'), foreign = otherGit('rev-parse', 'HEAD')
+  expect(foreign).not.toBe(head)
+  const report = { state: 'ready', summary: 'The requested inspection is complete.', git_evidence: {} }
+  await h.runTool(sessionId, 'orchestrator_report', { ...report, reply_to_trigger_id: root.id })
+  const initial = h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report!
+  expect(initial.gitEvidence).toMatchObject({ head, comparison: { status: 'unavailable' } })
+
+  const second = await followUp(root, '21')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Read README.md.', reply_to_trigger_id: second.id })
+  // A legacy summary and a file revision alone cannot identify the historical checkout, even if the SHA is valid.
+  const legacy = h.runtime.store.tickets.get(ticket.id)!
+  const prior = legacy.assignments.at(-1)!.report!
+  prior.summary = 'Git HEAD: ' + foreign
+  prior.gitEvidence = { head: null, file: { path: 'README.md', lastCommit: foreign } }
+  h.runtime.store.tickets.save(legacy)
+  const third = await followUp(root, '22')
+  await h.runTool(sessionId, 'orchestrator_report', { ...report, reply_to_trigger_id: third.id })
+  const final = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+  expect(final.gitEvidence).toMatchObject({ head, comparison: { status: 'unavailable' } })
+  expect(final.gitEvidence?.comparison).not.toHaveProperty('previousHead')
+  expect(final.summary).toContain('Git HEAD comparison: unavailable')
+  expect(final.summary).not.toMatch(/changed|advanced|前进|未变/i)
+
+  for (const [i, worktree] of [
+    { repository: 'other/project', directory: ticket.execution!.directory },
+    { repository: h.runtime.deployment.repository, directory: other.ticket.execution!.directory },
+  ].entries()) {
+    const stored = h.runtime.store.tickets.get(ticket.id)!
+    stored.assignments.at(-1)!.report!.gitEvidence = { head: foreign, worktree }
+    h.runtime.store.tickets.save(stored)
+    const next = await followUp(root, String(23 + i))
+    await h.runTool(sessionId, 'orchestrator_report', { ...report, reply_to_trigger_id: next.id })
+    expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.gitEvidence?.comparison)
+      .toEqual({ status: 'unavailable' })
+  }
+}, 30_000)
+
+it('keeps the Q4-93 README answer and replaces an unsupported HEAD bullet on the first report', async () => {
+  const { ticket, sessionId, trigger } = await h.acceptedTicket(feishu('1', '@bot 【Q4-93】请查 README.md 第一行。'))
+  const cwd = ticket.execution!.directory
+  const git = useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# Huawei Cloud AgentArts SDK\n')
+  git('add', 'README.md')
+  git('commit', '--quiet', '-m', 'Add SDK README')
+  const head = git('rev-parse', 'HEAD')
+  const finding = '- README 第一行：`# Huawei Cloud AgentArts SDK`'
+  const marker = '【Q4-93】'
+  const unchecked = `- HEAD 核对：当前 \`${head}\`（短号 ${head.slice(0, 7)}，"Bump version from 0.1.10 to 0.1.11"），与上一轮完全一致，无变化；fetch 后与 origin/main 亦为 0/0 同步。`
+
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: [marker, finding, unchecked].join('\n'),
+    git_evidence: { file: 'README.md' }, reply_to_trigger_id: trigger.id })
+
+  const { body } = await h.api('GET', 'tickets/' + ticket.id)
+  expect(body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [{ report: { state: 'ready',
+    gitEvidence: { head, file: { path: 'README.md', lastCommit: head }, comparison: { status: 'unavailable' } },
+  } }] })
+  const summary = h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report!.summary
+  expect(summary).toContain(marker)
+  expect(summary).toContain(finding)
+  expect(summary).not.toMatch(/HEAD 核对|短号|Bump version|与上一轮完全一致|无变化|origin\/main|0\/0/)
+  expect(summary.match(/^Git HEAD comparison: .+$/gm)).toEqual(['Git HEAD comparison: unavailable'])
+}, 30_000)
+
+it('reports unavailable revisions for an untracked file in a repository without commits', async () => {
+  const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot Show local README.md'))
+  const cwd = ticket.execution!.directory
+  useRealTicketGit(cwd)
+  writeFileSync(join(cwd, 'README.md'), '# Local SDK\n')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'The first line is # Local SDK.',
+    reply_to_trigger_id: trigger.id, git_evidence: { file: 'README.md' } })
+  expect((await h.api('GET', 'tickets/' + ticket.id)).body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [
+    { report: { gitEvidence: { head: null, file: { path: 'README.md', lastCommit: null }, comparison: { status: 'unavailable' } } } },
+  ] })
+}, 30_000)
+
+it('retains a genuine drop and completes a later read-only answer on the same ticket', async () => {
+  const root = feishu('1', '@bot Please verify the requested file.')
+  root.ticketTopicRoot = root.id
+  const { ticket, sessionId } = await h.acceptedTicket(root)
+  const reason = 'The requester withdrew the original task.'
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Request withdrawn.', drop_reason: reason,
+    reply_to_trigger_id: root.id })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended?.outcome).toBe('dropped')
+
+  const follow = feishu('2', 'Please read the first line now.', { root_id: 'om_1', mentions: [] })
+  follow.ticketTopicRoot = root.id
+  h.runtime.receive(follow)
+  await h.runtime.idle()
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'The first line is # SDK.', reply_to_trigger_id: follow.id })
+  expect(h.runtime.store.tickets.list()).toHaveLength(1)
+  expect((await h.api('GET', 'tickets/' + ticket.id)).body).toMatchObject({ ended: { outcome: 'completed' }, assignments: [
+    { report: { state: 'dropped' } }, { report: { state: 'ready' } },
+  ] })
+})
 
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))

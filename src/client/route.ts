@@ -47,15 +47,16 @@ export function parseRoute(value: unknown): Route | undefined {
 }
 
 const ROUTE_KEY = 'dsh-superagent/route'
-export interface Location { route: Route; stack: Route[]; group?: SettingsGroup | undefined }
+export interface Location { route: Route; stack: Route[]; group?: SettingsGroup | undefined; projectId?: string | undefined }
 export const lastSettingsGroup = ({ route, group }: Location): SettingsGroup => route.page === 'settings' ? route.query.group
   : group ?? 'source'
 export function initialLocation(): Location {
   try {
-    const stored = JSON.parse(sessionStorage.getItem(ROUTE_KEY) ?? 'null') as { route?: unknown; stack?: unknown; group?: unknown } | null
+    const stored = JSON.parse(sessionStorage.getItem(ROUTE_KEY) ?? 'null') as { route?: unknown; stack?: unknown; group?: unknown; projectId?: unknown } | null
     const route = parseRoute(stored?.route)
     const stack = Array.isArray(stored?.stack) ? stored.stack as unknown[] : []
-    if (route) return { route, stack: stack.flatMap(item => parseRoute(item) ?? []), group: pick(SETTINGS_GROUPS, stored?.group) }
+    if (route) return { route, stack: stack.flatMap(item => parseRoute(item) ?? []), group: pick(SETTINGS_GROUPS, stored?.group),
+      ...typeof stored?.projectId === 'string' && /^\d{1,20}$/.test(stored.projectId) ? { projectId: stored.projectId } : {} }
   } catch (error) {
     // Route memory is a convenience; an unreadable value falls back to HOME.
     void error

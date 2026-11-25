@@ -122,6 +122,29 @@ class ProjectRegistration(unittest.TestCase):
             state.check_group_history(legacy, "oc_b")
         state.check_group_history(legacy, "oc_a")
 
+    def test_shared_history_requires_a_durable_receipt_for_the_same_project_and_topic(self):
+        project = self.base / "sdk"
+        make_source(project)
+        trigger = {"source": "feishu", "meta": {"chatId": "oc_group", "messageId": "om_reply",
+                                                 "sharedFeishuRoot": "om_root"}}
+        pool = self.base / "routing.sqlite"
+        with closing(sqlite3.connect(project / state.DB)) as db, db:
+            db.execute("INSERT INTO trigger VALUES ('mid', ?, '')", (json.dumps(trigger),))
+        with closing(sqlite3.connect(pool)) as db, db:
+            db.execute("CREATE TABLE feishu_topic(chatId,rootId,repository)")
+            db.execute("CREATE TABLE feishu_message(chatId,messageId,rootId,triggerId)")
+            db.execute("INSERT INTO feishu_topic VALUES ('oc_group','om_root','owner/sdk')")
+            db.execute("INSERT INTO feishu_message VALUES ('oc_group','om_reply','om_root','mid')")
+        with mock.patch.object(state, "ROUTING_DB", str(pool)):
+            state.check_group_history(project, "oc_dedicated", "owner/sdk")
+            with self.assertRaisesRegex(ValueError, "其他飞书群"):
+                state.check_group_history(project, "oc_dedicated", "owner/tft")
+            trigger["meta"]["sharedFeishuRoot"] = "om_other"
+            with closing(sqlite3.connect(project / state.DB)) as db, db:
+                db.execute("UPDATE trigger SET value=? WHERE id='mid'", (json.dumps(trigger),))
+            with self.assertRaisesRegex(ValueError, "其他飞书群"):
+                state.check_group_history(project, "oc_dedicated", "owner/sdk")
+
 
 if __name__ == "__main__":
     unittest.main()
