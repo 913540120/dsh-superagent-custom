@@ -101,6 +101,22 @@ it('requires the matching origin, source frame, project and navigation request b
   expect(frame('1').closest('section')!.textContent).not.toContain('Hidden project error')
 })
 
+it('reselects the original Worker on an explicit row click even after native navigation changed the selected conversation', async () => {
+  await mount(); await open(0)
+  const original = frame('1')
+  const post = vi.spyOn(original.contentWindow!, 'postMessage')
+  await event('1', { type: 'ready' })
+  const first = post.mock.calls.at(-1)![0] as { requestId: string; hash: string }
+  await event('1', { type: 'opened', requestId: first.requestId })
+  await act(async () => { clients.select('1') })
+  expect(post).toHaveBeenCalledTimes(1) // Project resume preserves the view, including its current scroll position.
+  await open(0)
+  const next = post.mock.calls.at(-1)![0] as { requestId: string; hash: string }
+  expect(next.hash).toBe(first.hash)
+  expect(next.requestId).not.toBe(first.requestId)
+  expect(frame('1')).toBe(original)
+})
+
 it('never evicts an unknown or dirty native draft and accepts an eviction signal only from its own frame', async () => {
   await mount(); await open(0); await open(1)
   const primary = frame('1'), secondary = frame('2')

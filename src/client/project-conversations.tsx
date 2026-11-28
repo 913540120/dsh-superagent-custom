@@ -46,10 +46,6 @@ export function useProjectConversations(t: T) {
     if (project.runtime?.status !== 'online') throw new Error(t('projectConversationOffline'))
     const hash = new URL(nativeSessionHref(project.repositoryId, sessionId, ticketId), window.location.origin).hash
     const previous = current.current.find(frame => frame.project.repositoryId === project.repositoryId)
-    if (previous?.hash === hash) {
-      update(project.repositoryId, frame => ({ ...frame, lastUsed: ++sequence.current }))
-      setActive(project.repositoryId); return
-    }
     let retained = current.current
     if (!previous && retained.length >= MAX_CLIENTS) {
       const disposable = retained.filter(frame => frame.dirty === false).sort((a, b) => a.lastUsed - b.lastUsed)[0]
