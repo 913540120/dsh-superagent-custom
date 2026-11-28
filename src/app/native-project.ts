@@ -1,14 +1,17 @@
-/** Mount a registered satellite's native DSH Web application on the operator's existing loopback origin. */
+/** Mount a registered project's native DSH Web application on the operator's existing loopback origin. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { createHash } from 'node:crypto'
 import { request, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { controllerProject, ProjectControllerError, projectManagementEnabled } from './project-controller.ts'
+import { embeddedNativeHtml, nativeBootstrapAllowed, nativeStorageBootstrap } from './native-embed-storage.ts'
 
 export const NATIVE_PREFIX = '/orchestrator/native/'
 const mux = '/api/remote.mux'
 const satellitePort = (port: number) => Number.isInteger(port) && port >= 39100 && port <= 39999
+const bootstrapPath = '/assets/superagent-embed.js'
+const MAX_INDEX_BYTES = 2 * 1024 * 1024
 
 function nativePath(raw: string) {
   // Validate the wire path before URL normalization. Never forward a login exchange or another panel/proxy.
@@ -22,11 +25,14 @@ function nativePath(raw: string) {
   const parts = decoded.slice(1).split('/')
   if (parts.some((part, i) => part === '.' || part === '..' || (!part && i < parts.length - 1)
       || /[\\?#\u0000-\u001f\u007f]/.test(part))) return
-  if ([...new URLSearchParams(query).keys()].some(key => /^(?:token|access_token)$/i.test(key))) return
+  const params = new URLSearchParams(query)
+  if ([...params.keys()].some(key => /^(?:token|access_token)$/i.test(key))) return
+  const embedded = params.getAll('superagent-embed')
+  if (embedded.length && (embedded.length !== 1 || embedded[0] !== match[1] || match[2] !== '/')) return
   const route = match[2]!
   if (!(route === '/' || route === '/api' || route === '/open-in-app/apps' || /^\/(?:plugins|assets|api)\//.test(route)
       || /^\/(?:manifest\.webmanifest|favicon(?:-dark)?\.svg)$/.test(route))) return
-  return { id: match[1]!, route, upstream: route + query }
+  return { id: match[1]!, route, upstream: route + query, embedded: embedded.length === 1 }
 }
 
 function selectedHeaders(headers: IncomingHttpHeaders, names: string[]) {
@@ -36,6 +42,11 @@ function selectedHeaders(headers: IncomingHttpHeaders, names: string[]) {
     if (typeof value === 'string') selected[name] = value
   }
   return selected
+}
+
+function browserSecurityHeaders(headers: IncomingHttpHeaders) {
+  return Object.fromEntries(['content-security-policy', 'content-security-policy-report-only', 'x-frame-options']
+    .flatMap(name => headers[name] === undefined ? [] : [[name, headers[name]!]]))
 }
 
 function errorText(status: number): string {
@@ -55,7 +66,7 @@ function deny(res: ServerResponse, status: number) {
 
 const failureStatus = (err: unknown) => err instanceof ProjectControllerError ? err.status : 503
 
-/** No source credentials are generated. The satellite checks the same authority-bound cookie on its index and Gateway. */
+/** No source credentials are generated. Each runtime checks the same authority-bound cookie on its index and Gateway. */
 export function nativeProjectMount(ctx: Context) {
   const upgradeRoutes = new Map<string, () => void>()
   const sockets = new Set<Duplex>()
@@ -68,8 +79,8 @@ export function nativeProjectMount(ctx: Context) {
     if (existing) return existing
     const pending = controllerProject(id).then(project => {
       const runtime = project.runtime
-      if (project.repositoryId !== id || runtime?.status !== 'online' || runtime.primary !== false
-          || !runtime.port || !satellitePort(runtime.port))
+      if (project.repositoryId !== id || runtime?.status !== 'online' || !runtime.port ||
+          !(runtime.primary === true ? runtime.port === 3082 : runtime.primary === false && satellitePort(runtime.port)))
         throw new ProjectControllerError(503, 'Project is unavailable')
       return runtime.port
     }).finally(() => checking.delete(id))
@@ -108,6 +119,11 @@ export function nativeProjectMount(ctx: Context) {
         return deny(res, 404)
       const port = await resolvePort(path.id)
       if (disposed || res.destroyed) return deny(res, 503)
+      if (path.route === bootstrapPath) {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' })
+        res.end(req.method === 'HEAD' ? undefined : nativeStorageBootstrap(path.id)); return
+      }
       if (path.route === '/' && !upgradeRoutes.has(path.id)) {
         const dispose = ctx.webServer.registerUpgrade({ path: NATIVE_PREFIX + path.id + mux,
           handler: (request, socket, head) => upgrade(path.id, request, socket, head) })
@@ -122,10 +138,36 @@ export function nativeProjectMount(ctx: Context) {
             (path.route === '/' && status >= 400)) {
           reply.resume(); deny(res, status >= 400 ? status : 502); return
         }
+        if (path.embedded && req.method === 'GET') {
+          if (status !== 200 || !/^text\/html(?:;|$)/i.test(reply.headers['content-type'] ?? '') ||
+              (reply.headers['content-encoding'] && reply.headers['content-encoding'] !== 'identity') ||
+              !nativeBootstrapAllowed(reply.headers['content-security-policy']) ||
+              String(reply.headers['x-frame-options'] ?? '').toUpperCase() === 'DENY') {
+            reply.resume(); deny(res, 503); return
+          }
+          const chunks: Buffer[] = []
+          let size = 0
+          reply.on('data', (chunk: Buffer) => {
+            size += chunk.length
+            if (size > MAX_INDEX_BYTES) { reply.destroy(); deny(res, 503); return }
+            chunks.push(chunk)
+          })
+          reply.once('error', () => deny(res, 503))
+          reply.once('end', () => {
+            if (res.destroyed || res.writableEnded) return
+            try {
+              const html = embeddedNativeHtml(Buffer.concat(chunks).toString('utf8'))
+              res.writeHead(status, { ...selectedHeaders(reply.headers, ['content-type']), ...browserSecurityHeaders(reply.headers),
+                'x-content-type-options': 'nosniff', 'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer' })
+              res.end(html)
+            } catch { deny(res, 503) }
+          })
+          return
+        }
         const immutable = (path.route.startsWith('/assets/') || path.route.startsWith('/plugins/')) &&
           reply.headers['cache-control']?.split(',').some(directive => directive.trim() === 'immutable')
         res.writeHead(status, { ...selectedHeaders(reply.headers, ['content-type', 'etag', 'content-range',
-          'accept-ranges', 'content-encoding', 'content-security-policy']), 'x-content-type-options': 'nosniff',
+          'accept-ranges', 'content-encoding']), ...browserSecurityHeaders(reply.headers), 'x-content-type-options': 'nosniff',
           'cache-control': immutable ? 'private, max-age=31536000, immutable' : 'private, no-store', 'referrer-policy': 'no-referrer' })
         reply.once('error', () => res.destroy())
         reply.pipe(res)

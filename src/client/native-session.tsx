@@ -55,7 +55,8 @@ async function waitForCatalog(host: NativeHost, signal: AbortSignal) {
 }
 
 /** Resolve both the repository and the ticket against the registered host before selecting any Session. */
-export async function openProjectConversation(host: NativeHost, call: Call, projectId: string, hash: string, t: T, signal: AbortSignal) {
+export async function openProjectConversation(host: NativeHost, call: Call, projectId: string, hash: string, t: T, signal: AbortSignal,
+  options: { allowPrimary?: boolean } = {}) {
   const params = new URLSearchParams(hash.slice(1))
   const ticketId = params.get('superagent-worker')
   const masterId = params.get('superagent-master')
@@ -64,7 +65,8 @@ export async function openProjectConversation(host: NativeHost, call: Call, proj
   const [projects, state] = await Promise.all([call('GET projects'), call('GET state')])
   if (signal.aborted) return
   const project = projects.projects.find(item => item.repositoryId === projectId)
-  if (!project || project.runtime?.primary || state.setup.accounts?.repository.toLowerCase() !== project.repository.toLowerCase())
+  if (!project || (!options.allowPrimary && project.runtime?.primary)
+      || state.setup.accounts?.repository.toLowerCase() !== project.repository.toLowerCase())
     throw new Error(t('nativeProjectMismatch'))
   if (ticketId) {
     const ticket = await call('GET tickets/:id', { id: ticketId })
@@ -110,7 +112,7 @@ export function NativeSessionLaunch({ projectId, host, t }: { projectId: string;
     const controller = new AbortController()
     const timer = setTimeout(() => { controller.abort(); setStatus({ error: t('nativeOpenTimeout') }) }, 30_000)
     setStatus({})
-    void openProjectConversation(host, caller(() => messages(t), projectId), projectId, hash, t, controller.signal)
+    void openProjectConversation(host, caller(() => messages(t), projectId), projectId, hash, t, controller.signal, { allowPrimary: true })
       .then(() => { if (!controller.signal.aborted) setStatus({ opened: true }) })
       .catch(error => { if (!controller.signal.aborted) setStatus({ error: errorText(error), archived: error instanceof ArchivedSession }) })
       .finally(() => clearTimeout(timer))
