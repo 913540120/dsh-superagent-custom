@@ -345,6 +345,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/project-controller.ts` | Forwards panel project requests through the deployment controller's Unix socket |
 | `src/app/native-project.ts` | Serves a registered project's native DSH client and WebSocket through the logged-in browser's loopback connection |
+| `src/app/native-embed-storage.ts` | Isolates native browser drafts and selection by project before initialization while retaining the upstream content security policy |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
@@ -388,6 +389,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/project-receipts.tsx` | Loads recent shared-chat deliveries on demand and opens a linked ticket in its owning project |
 | `src/client/project-workspaces.tsx` | Shows the selected project's registered directories and opens its tickets and Worker conversations from the DSH sidebar |
 | `src/client/native-session.tsx` | Verifies the selected project's saved conversation and opens it in the host workspace |
+| `src/client/native-embed.tsx` | Validates parent navigation commands, opens verified original Sessions and adapts the native layout inside an embedded document |
+| `src/client/project-conversations.tsx` | Keeps the project selector and bounded native views in one page, preserving drafts and ignoring stale navigation responses |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
@@ -448,6 +451,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-workspaces.spec.tsx` | Checks sidebar navigation, project isolation during slow reads, and restoration of the primary workspace list |
 | `tests/native-project.spec.ts` | Checks browser admission, project ownership, HTTP resources, and the native project's WebSocket |
 | `tests/native-session.spec.tsx` | Checks that a project link opens the original conversation after its catalog loads, and reports a missing or mismatched session |
+| `tests/native-embed-storage.spec.ts` | Checks project storage isolation for duplicate Session IDs, draft protection and CSP compatibility |
+| `tests/native-embed.spec.tsx` | Checks authenticated frame messages, cancellation, original-session selection and the embedded layout adapter |
+| `tests/panel-conversations.spec.tsx` | Checks stable native views, stale-response rejection, reconnects, offline errors and bounded caching without discarding drafts |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
