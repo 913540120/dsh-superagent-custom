@@ -35,8 +35,6 @@ it('pages the satellite registry and opens only Workers known to that project', 
   ]) }
   vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
   try {
-    const primary = serve(run, '127.0.0.1', {}, 3082, registry)
-    expect((await primary('GET', 'project-workspaces')).status).toBe(404)
     const satellite = serve(run, '127.0.0.1', {}, 39101, registry)
     expect((await satellite('GET', 'project-workspaces', undefined, { 'x-orchestrator-expected-repository': 'owner/sdk' })).status).toBe(409)
     expect(registry.list).not.toHaveBeenCalled()
@@ -50,6 +48,41 @@ it('pages the satellite registry and opens only Workers known to that project', 
     expect((await satellite('POST', 'project-workspaces')).status).toBe(404)
     vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '0')
     expect((await satellite('GET', 'project-workspaces')).status).toBe(404)
+  } finally { vi.unstubAllEnvs() }
+})
+
+it('filters the managed primary registry to its own Workers before paging, without leaking foreign or empty paths', async () => {
+  const workerTitles = vi.fn(() => new Map([['own-a', 'SDK first'], ['own-b', 'SDK second']]))
+  const run = { store: { read: { workerTitles } }, configured: () => true, deployment: { repository: 'owner/sdk' } }
+  const registry = { list: vi.fn(() => [
+    { id: 'foreign', path: '/private/tft', title: 'Legacy TFT', sessionIds: ['worker-foreign'] },
+    { id: 'empty', path: '/old/manual', title: 'Old empty', sessionIds: ['manual'] },
+    { id: 'a', path: '/sdk/a', title: 'SDK A', sessionIds: ['worker-own-a', 'worker-foreign'] },
+    { id: 'foreign-2', path: '/private/other', title: 'Another legacy', sessionIds: ['worker-foreign'] },
+    { id: 'b', path: '/sdk/b', title: 'SDK B', sessionIds: ['worker-own-b'] },
+  ]) }
+  vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+  try {
+    const primary = serve(run, '127.0.0.1', {}, 3082, registry)
+    expect((await primary('GET', 'project-workspaces?limit=1')).body).toEqual({
+      items: [{ id: 'a', path: '/sdk/a', title: 'SDK A', sessions: [{ ticketId: 'own-a', sessionId: 'worker-own-a', title: 'SDK first' }] }],
+      next_offset: 1,
+    })
+    expect((await primary('GET', 'project-workspaces?offset=1&limit=1')).body).toEqual({
+      items: [{ id: 'b', path: '/sdk/b', title: 'SDK B', sessions: [{ ticketId: 'own-b', sessionId: 'worker-own-b', title: 'SDK second' }] }],
+      next_offset: null,
+    })
+    expect((await primary('GET', 'project-workspaces?offset=2&limit=1')).body).toEqual({ items: [], next_offset: null })
+    expect(workerTitles.mock.calls).toEqual(Array.from({ length: 3 }, () => [['foreign', 'own-a', 'own-b']]))
+    workerTitles.mockReturnValueOnce(new Map())
+    expect((await primary('GET', 'project-workspaces')).body).toEqual({ items: [], next_offset: null })
+    registry.list.mockClear()
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '0')
+    expect((await primary('GET', 'project-workspaces')).status).toBe(404)
+    vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
+    expect((await serve({ ...run, configured: () => false }, '127.0.0.1', {}, 3082, registry)('GET', 'project-workspaces')).status).toBe(404)
+    expect((await serve(run, '127.0.0.1', {}, 3083, registry)('GET', 'project-workspaces')).status).toBe(404)
+    expect(registry.list).not.toHaveBeenCalled()
   } finally { vi.unstubAllEnvs() }
 })
 
