@@ -11,6 +11,7 @@ const TEXT = {
   close: ['关闭', 'Close'],
   projectWorkspaces: ['项目工作区', 'Project workspaces'],
   projectPicker: ['项目', 'Project'],
+  projectSelectingWorkspace: ['正在打开项目的工作区和原会话…', 'Opening the project workspace and original conversation…'],
   projectManage: ['管理项目', 'Manage projects'],
   projectNotOnline: ['未在线', 'Offline'],
   projectResumeConversation: ['返回原会话', 'Resume conversation'],

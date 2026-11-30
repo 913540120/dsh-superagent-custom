@@ -28,6 +28,7 @@
 .dt-workspace-group li { justify-content: space-between; }
 .dt-workspace-session { text-decoration: none; color: inherit; font: inherit; text-align: start; cursor: pointer; padding: 4px; border-radius: 5px; min-width: 0; flex: 1; }
 .dt-workspace-group summary:hover, .dt-workspace-session:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-workspace-session[aria-current="page"] { background: var(--dsw-alias-interactive-bg-hover); font-weight: 600; }
 .dt-workspace-group summary:focus-visible, .dt-workspace-session:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); }
 .dt-workspace-paging { margin-top: 8px; justify-content: space-between; }
 .dt-workspace-rail { display: flex; margin: 4px auto; }

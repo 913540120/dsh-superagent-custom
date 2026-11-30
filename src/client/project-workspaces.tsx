@@ -1,5 +1,5 @@
 /** Project-scoped view of the workspace region in the DSH sidebar. */
-import { useLayoutEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { SidebarSectionOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { usePoll } from './api.ts'
@@ -32,12 +32,17 @@ export function ProjectWorkspaceSidebar() {
 }
 
 function WorkspacePage({ offset, setOffset }: { offset: number; setOffset: (value: number) => void }) {
-  const { t, call, navigate, projectId, conversationProjectId, openSession, embeddedSessions, notify } = usePanel()
+  const { t, call, navigate, projectId, conversationProjectId, selectedSessionId, openSession, embeddedSessions, notify } = usePanel()
   const sessionProjectId = conversationProjectId ?? projectId
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET project-workspaces', { query: { offset, limit: PAGE_SIZE } }),
     [call, offset], 15_000)
   const repo = setup?.accounts?.repository
+  const selectedRow = useRef<HTMLAnchorElement | null>(null)
+  useLayoutEffect(() => {
+    const group = selectedRow.current?.closest('details')
+    if (group) group.open = true
+  }, [selectedSessionId, data])
   return <nav className="dt-workspace-sidebar" aria-label={t('projectWorkspaces')}>
     <header className="dt-workspace-head">
       <h2>{t('projectWorkspaces')}</h2>
@@ -55,6 +60,8 @@ function WorkspacePage({ offset, setOffset }: { offset: number; setOffset: (valu
       <div className="dt-workspace-path" title={workspace.path}>{workspace.path}</div>
       {workspace.sessions.length ? <ul>{workspace.sessions.map(session => <li key={session.sessionId}>
         <a className="dt-workspace-session" title={session.title}
+          ref={session.sessionId === selectedSessionId ? selectedRow : undefined}
+          aria-current={session.sessionId === selectedSessionId ? 'page' : undefined}
           href={sessionProjectId ? nativeSessionHref(sessionProjectId, session.sessionId, session.ticketId) : '#'}
           onClick={event => {
             if (!embeddedSessions || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return

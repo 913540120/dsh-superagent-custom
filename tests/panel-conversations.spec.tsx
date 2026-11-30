@@ -40,7 +40,128 @@ async function event(id: string, data: object, source: MessageEventSource | null
 const loading = (id: string) => frame(id).closest('section')!.querySelector('.dt-native-loading')
 
 afterEach(() => {
-  act(() => root?.unmount()); root = undefined; container?.remove(); vi.restoreAllMocks()
+  act(() => root?.unmount()); root = undefined; container?.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear()
+})
+
+type Lookup = { path: string; projectId: string | null; state: string | null; offset: string | null }
+function lookups(answer: (request: Lookup) => unknown | Promise<unknown>) {
+  const requests: Lookup[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit) => {
+    const url = new URL(input, window.location.origin)
+    const request = { path: url.pathname.replace('/orchestrator/api/', ''),
+      projectId: new Headers(init.headers).get('x-orchestrator-project'), state: url.searchParams.get('state'), offset: url.searchParams.get('offset') }
+    requests.push(request)
+    expect(init.method).toBe('GET')
+    const value = await answer(request)
+    return value instanceof Response ? value : Response.json(value)
+  }))
+  return requests
+}
+const list = (...items: object[]) => ({ items, next_offset: null })
+const worker = (id: string, updatedAt = '2026-11-30T02:00:00Z') => ({ id, sessionId: 'worker-' + id, updatedAt })
+const stored = (id: string) => 'dsh-superagent/last-conversation/' + id
+
+it('opens a cold project directly from its running Worker and preserves the cached view on later project selections', async () => {
+  const requests = lookups(request => request.path === 'tickets' ? list(worker('active-' + request.projectId)) : {})
+  await mount()
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(visible()).toEqual(['2'])
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=active-2&session=worker-active-2')
+  expect(requests).toEqual([{ path: 'tickets', projectId: '2', state: 'working', offset: '0' }])
+  const secondary = frame('2')
+  const post = vi.spyOn(secondary.contentWindow!, 'postMessage')
+  await event('2', { type: 'ready' })
+  const requestId = clients.frames.find(item => item.project.repositoryId === '2')!.requestId
+  await event('2', { type: 'opened', requestId })
+  await act(async () => { await clients.selectProject(projects[0]!) })
+  const count = requests.length, navigations = post.mock.calls.length
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(visible()).toEqual(['2'])
+  expect(frame('2')).toBe(secondary)
+  expect(requests).toHaveLength(count)
+  expect(post).toHaveBeenCalledTimes(navigations)
+})
+
+it('chooses the most recently updated existing Worker without confusing queued tickets with a usable conversation', async () => {
+  lookups(request => request.state === 'working' ? list({ id: 'queued' }) : request.state === 'open'
+    ? list(worker('old-open', '2026-11-20T01:00:00Z')) : list(worker('recent-ended')))
+  await mount()
+  await act(async () => { await clients.selectProject(projects[0]!) })
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=recent-ended&session=worker-recent-ended')
+})
+
+it('finds an existing Worker behind a page of tickets that have never received a Session', async () => {
+  const requests = lookups(request => request.offset === '0' ? { items: [{ id: 'waiting' }], next_offset: 20 }
+    : list(worker('running-next-page')))
+  await mount()
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(requests.map(row => row.offset)).toEqual(['0', '20'])
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=running-next-page&session=worker-running-next-page')
+})
+
+it('persists only a verified original conversation and restores it after remount instead of replacing it with the latest Worker', async () => {
+  const requests = lookups(request => request.path === 'tickets/original'
+    ? { id: 'original', sessionId: 'worker-original', assignments: [] } : list(worker('newest')))
+  await mount(); await open(1, 'worker-original', 'original')
+  expect(sessionStorage.getItem(stored('2'))).toBeNull()
+  await event('2', { type: 'ready' })
+  await event('2', { type: 'opened', requestId: clients.frames[0]!.requestId })
+  expect(JSON.parse(sessionStorage.getItem(stored('2'))!)).toEqual({ sessionId: 'worker-original', ticketId: 'original' })
+  act(() => root!.unmount()); root = undefined; container!.remove()
+  await mount()
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(requests).toEqual([{ path: 'tickets/original', projectId: '2', state: null, offset: null }])
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=original&session=worker-original')
+})
+
+it('replaces an obsolete or mismatched saved target with a valid project Worker and uses the Router when no Worker exists', async () => {
+  sessionStorage.setItem(stored('2'), JSON.stringify({ sessionId: 'foreign-worker', ticketId: 'old' }))
+  lookups(request => request.path === 'tickets/old' ? { id: 'old', sessionId: 'own-worker', assignments: [] }
+    : request.path === 'state' ? { masterId: 'router-' + request.projectId }
+    : request.projectId === '2' ? list(worker('valid')) : list())
+  await mount()
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=valid&session=worker-valid')
+  await act(async () => { await clients.selectProject(projects[0]!) })
+  expect(clients.frames.find(item => item.project.repositoryId === '1')!.hash).toBe('#superagent-master=router-1')
+})
+
+it('discards a slow project lookup after a later selection or a return to the management panel', async () => {
+  let finish!: (value: object) => void
+  const pending = new Promise<object>(resolve => { finish = resolve })
+  lookups(request => request.projectId === '1' ? pending : list(worker('second')))
+  await mount()
+  let first!: Promise<void>
+  await act(async () => { first = clients.selectProject(projects[0]!) })
+  expect(clients.active).toBe('1')
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  await act(async () => { finish(list(worker('late-first'))); await first })
+  expect(clients.active).toBe('2')
+  expect(frame('1')).toBeNull()
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=second&session=worker-second')
+
+  let finishNext!: (value: object) => void
+  const next = new Promise<object>(resolve => { finishNext = resolve })
+  lookups(() => next)
+  await act(async () => { first = clients.selectProject(projects[0]!) })
+  await act(async () => { clients.hide() })
+  await act(async () => { finishNext(list(worker('hidden-first'))); await first })
+  expect(clients.active).toBeUndefined()
+  expect(frame('1')).toBeNull()
+})
+
+it('keeps a cold lookup failure in the selected project view and permits retry without opening an unrelated conversation', async () => {
+  let fail = true
+  lookups(() => fail ? new Response('unavailable', { status: 503 }) : list(worker('recovered')))
+  await mount()
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(clients.active).toBe('2')
+  expect(clients.selection?.error).toBeTruthy()
+  expect(frame('2')).toBeNull()
+  fail = false
+  await act(async () => { await clients.selectProject(projects[1]!) })
+  expect(clients.selection?.error).toBeUndefined()
+  expect(clients.frames[0]!.hash).toBe('#superagent-worker=recovered&session=worker-recovered')
 })
 
 it('reuses both native documents across project selection and panel visits without changing their src', async () => {

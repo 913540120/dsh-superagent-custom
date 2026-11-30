@@ -2,26 +2,90 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Project, ProjectList } from '../app/api.ts'
 import { Button } from './controls.tsx'
-import { usePoll } from './api.ts'
-import { usePanel, usePanelData } from './provider.tsx'
+import { ApiError, caller, usePoll, type Call, type TicketRow } from './api.ts'
+import { messages, usePanel, usePanelData } from './provider.tsx'
 import { nativeSessionHref } from './native-session.tsx'
 import { NATIVE_EMBED_CHANNEL, nativeEmbedHref } from './native-embed.tsx'
-import type { T } from './text.ts'
+import { errorText, type T } from './text.ts'
 
 const CHANNEL = NATIVE_EMBED_CHANNEL
 const MAX_CLIENTS = 2
+type Target = { sessionId: string; ticketId?: string }
+const selectionKey = (id: string) => `dsh-superagent/last-conversation/${id}`
+const VIEW_KEY = 'dsh-superagent/conversation-project'
+function rememberedView() {
+  try { const value = sessionStorage.getItem(VIEW_KEY); return value && /^[1-9][0-9]{0,18}$/.test(value) ? value : undefined } catch { return }
+}
+function savedTarget(id: string): Target | undefined {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(selectionKey(id)) ?? 'null') as Partial<Target> | null
+    if (typeof value?.sessionId === 'string' && value.sessionId.length > 0 && value.sessionId.length <= 512 &&
+        (value.ticketId === undefined || (typeof value.ticketId === 'string' && value.ticketId.length > 0 && value.ticketId.length <= 512)))
+      return value as Target
+  } catch { /* Browser memory is optional. */ }
+}
+function rememberTarget(id: string, hash: string) {
+  const parts = new URLSearchParams(hash.slice(1))
+  const ticketId = parts.get('superagent-worker'), sessionId = parts.get('session') ?? parts.get('superagent-master')
+  if (sessionId) try { sessionStorage.setItem(selectionKey(id), JSON.stringify({ sessionId, ...ticketId ? { ticketId } : {} })) } catch { /* Optional. */ }
+}
+
+/** Read-only selection. The child validates ownership again against its own native Session catalog. */
+async function defaultTarget(id: string, call: Call, signal: AbortSignal): Promise<Target> {
+  const saved = savedTarget(id)
+  if (saved) {
+    try {
+      if (saved.ticketId) {
+        const ticket = await call('GET tickets/:id', { id: saved.ticketId })
+        signal.throwIfAborted()
+        if (ticket.sessionId === saved.sessionId || ticket.assignments.some(item => item.ref === saved.sessionId)) return saved
+      } else {
+        const state = await call('GET state'); signal.throwIfAborted()
+        if (state.masterId === saved.sessionId) return saved
+      }
+    } catch (error) { if (!(error instanceof ApiError && error.missing)) throw error }
+    signal.throwIfAborted()
+    try { sessionStorage.removeItem(selectionKey(id)) } catch { /* Optional. */ }
+  }
+  const newestWorker = async (state: 'working' | 'open' | 'ended'): Promise<TicketRow | undefined> => {
+    let offset = 0
+    while (true) {
+      signal.throwIfAborted()
+      const page = await call('GET tickets', { query: { state, offset, limit: 20 } })
+      signal.throwIfAborted()
+      const worker = page.items.find(item => item.sessionId)
+      if (worker || page.next_offset == null) return worker
+      offset = page.next_offset
+    }
+  }
+  let worker = await newestWorker('working')
+  if (!worker) {
+    const candidates = (await Promise.all([newestWorker('open'), newestWorker('ended')])).filter((item): item is TicketRow => !!item)
+    worker = candidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+  }
+  signal.throwIfAborted()
+  if (worker?.sessionId) return { sessionId: worker.sessionId, ticketId: worker.id }
+  return { sessionId: (await call('GET state')).masterId }
+}
 type Frame = { project: Project; hash: string; requestId: string; ready: boolean; generation: number; lastUsed: number; dirty?: boolean;
   phase: 'loading' | 'opened' | 'error'; error?: string; title: string }
 
 export function useProjectConversations(t: T) {
   const [frames, setFrames] = useState<Frame[]>([])
   const [active, setActive] = useState<string>()
+  const [selection, setSelection] = useState<{ project: Project; error?: string }>()
+  const initialProject = useRef(rememberedView())
+  const pending = useRef<AbortController>()
   const current = useRef(frames); current.current = frames
   const windows = useRef(new Map<string, HTMLIFrameElement>())
   const sequence = useRef(0)
   const nextRequest = () => String(++sequence.current)
+  const cancelSelection = () => { pending.current?.abort(); pending.current = undefined; setSelection(undefined) }
   const update = (projectId: string, change: (frame: Frame) => Frame) =>
     setFrames(all => all.map(frame => frame.project.repositoryId === projectId ? change(frame) : frame))
+  useEffect(() => {
+    try { if (active) sessionStorage.setItem(VIEW_KEY, active); else sessionStorage.removeItem(VIEW_KEY) } catch { /* Optional. */ }
+  }, [active])
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {
@@ -33,16 +97,18 @@ export function useProjectConversations(t: T) {
         phase: 'loading', dirty: undefined, error: undefined, requestId: nextRequest() }))
       else if (data.type === 'draft' && typeof data.dirty === 'boolean')
         update(data.projectId, item => ({ ...item, dirty: data.dirty as boolean }))
-      else if (data.requestId === frame.requestId && (data.type === 'opened' || data.type === 'error'))
+      else if (data.requestId === frame.requestId && (data.type === 'opened' || data.type === 'error')) {
+        if (data.type === 'opened') rememberTarget(data.projectId, frame.hash)
         update(data.projectId, item => item.requestId !== data.requestId ? item : ({ ...item,
           phase: data.type === 'opened' ? 'opened' : 'error',
           error: typeof data.error === 'string' ? data.error.slice(0, 2000) : undefined }))
+      }
     }
     window.addEventListener('message', receive)
-    return () => window.removeEventListener('message', receive)
+    return () => { pending.current?.abort(); window.removeEventListener('message', receive) }
   }, [])
 
-  const open = async (project: Project, sessionId: string, ticketId?: string) => {
+  const openFrame = (project: Project, sessionId: string, ticketId?: string) => {
     if (project.runtime?.status !== 'online') throw new Error(t('projectConversationOffline'))
     const hash = new URL(nativeSessionHref(project.repositoryId, sessionId, ticketId), window.location.origin).hash
     const previous = current.current.find(frame => frame.project.repositoryId === project.repositoryId)
@@ -58,13 +124,47 @@ export function useProjectConversations(t: T) {
     const next = previous ? retained.map(item => item === previous ? frame : item) : [...retained, frame]
     current.current = next; setFrames(next); setActive(project.repositoryId)
   }
+  const open = async (project: Project, sessionId: string, ticketId?: string) => {
+    cancelSelection()
+    try { openFrame(project, sessionId, ticketId) }
+    catch (error) {
+      if (!current.current.some(frame => frame.project.repositoryId === active)) {
+        setActive(project.repositoryId); setSelection({ project, error: errorText(error) })
+      }
+      throw error
+    }
+  }
   const select = (projectId: string) => {
+    cancelSelection()
     const found = current.current.find(frame => frame.project.repositoryId === projectId)
     setActive(found ? projectId : undefined)
     if (found) update(projectId, frame => ({ ...frame, lastUsed: ++sequence.current }))
   }
+  const selectProject = async (project: Project) => {
+    cancelSelection()
+    if (project.runtime?.status === 'online' && current.current.some(frame => frame.project.repositoryId === project.repositoryId)) {
+      select(project.repositoryId); return
+    }
+    setActive(project.repositoryId)
+    setSelection({ project })
+    const controller = new AbortController(); pending.current = controller
+    const timer = setTimeout(() => {
+      controller.abort()
+      if (pending.current === controller) setSelection({ project, error: t('nativeOpenTimeout') })
+    }, 30_000)
+    try {
+      if (project.runtime?.status !== 'online') throw new Error(t('projectConversationOffline'))
+      const target = await defaultTarget(project.repositoryId, caller(() => messages(t), project.repositoryId), controller.signal)
+      if (controller.signal.aborted) return
+      openFrame(project, target.sessionId, target.ticketId)
+      setSelection(undefined)
+    } catch (error) {
+      if (!controller.signal.aborted) setSelection({ project, error: errorText(error) })
+    } finally { clearTimeout(timer) }
+  }
   const retry = (projectId: string) => update(projectId, frame => ({ ...frame, phase: 'loading', error: undefined, requestId: nextRequest() }))
-  return { frames, active, windows, open, select, hide: () => setActive(undefined), retry }
+  return { frames, active, selection, initialProject, windows, open, select, selectProject,
+    hide: () => { cancelSelection(); setActive(undefined) }, retry }
 }
 export type ProjectConversations = ReturnType<typeof useProjectConversations>
 
@@ -107,6 +207,10 @@ export function ProjectConversationFrames({ clients, t }: { clients: ProjectConv
   return <div className="dt-native-frames" hidden={!clients.active}>
     {clients.frames.map(frame => <NativeFrame key={frame.project.repositoryId} frame={frame} t={t} clients={clients}
       visible={clients.active === frame.project.repositoryId} />)}
+    {clients.selection && <div className="dt-native-loading" role={clients.selection.error ? 'alert' : 'status'}>
+      <p>{clients.selection.error ?? t('projectSelectingWorkspace')}</p>
+      {clients.selection.error && <Button onClick={() => { void clients.selectProject(clients.selection!.project) }}>{t('nativeRetry')}</Button>}
+    </div>}
   </div>
 }
 
