@@ -138,6 +138,8 @@ def global_workers():
         return None
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            # Hot policy updates and admission transactions must not produce a mixed panel snapshot.
+            db.execute("BEGIN")
             limit, memory_limit = 2, None
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_capacity'").fetchone():
                 policy = db.execute("SELECT limitValue,memoryLimitPercent FROM worker_capacity WHERE id=1").fetchone()

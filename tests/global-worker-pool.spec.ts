@@ -236,3 +236,64 @@ it.each([2, 4])('arbitrates %i seats across real competing processes and recover
     }))
   }
 }, 15_000)
+
+it('applies the shared memory gate across competing processes and resumes the existing queue after pressure falls', async () => {
+  instance('bootstrap', 100)
+  edit('UPDATE worker_capacity SET limitValue=4,memoryLimitPercent=60')
+  const meminfo = join(dir, 'meminfo')
+  const available = (kilobytes: number) => writeFileSync(meminfo, `MemTotal: 10000 kB\nMemAvailable: ${kilobytes} kB\n`)
+  available(4000) // Exactly 60% used: no contender may start.
+  const url = new URL('../src/executor/global-worker-pool.ts', import.meta.url).href
+  const script = `import { readFileSync } from 'node:fs';
+    import { GlobalWorkerPool, memoryUsedPercent } from ${JSON.stringify(url)};
+    const pool = new GlobalWorkerPool(process.env.DSH_SUPERAGENT_WORKER_POOL, process.argv[1],
+      {pid:process.pid,birth:'test',boot:'test',invocation:'',groupPath:'',groupInode:''},
+      ({pid}) => { try { process.kill(pid,0); return true } catch (err) { return err.code !== 'ESRCH' } },
+      () => memoryUsedPercent(readFileSync(process.argv[2], 'utf8')));
+    const attempt = () => console.log(pool.tryAcquire('task') ? 'held' : 'waiting');
+    attempt();
+    process.on('message', command => {
+      if (command === 'release') { pool.release('task'); console.log('released') }
+      else attempt();
+    });`
+  const children: ChildProcess[] = []
+  try {
+    const attempts = Array.from({ length: 5 }, (_, index) => {
+      const child = spawn(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', script, String(index), meminfo], {
+        env: { ...process.env, DSH_SUPERAGENT_WORKER_POOL: path }, stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+      })
+      children.push(child)
+      const lines = createInterface({ input: child.stdout! })
+      return { child, lines, first: once(lines, 'line'), command(value: string) {
+        const reply = once(lines, 'line'); child.send(value); return reply.then(([line]) => line as string)
+      } }
+    })
+    expect(await Promise.all(attempts.map(item => item.first))).toEqual(Array.from({ length: 5 }, () => ['waiting']))
+    const queued = rows('SELECT seq,pid FROM worker_slot ORDER BY seq')
+    expect(rows('SELECT count(slot) AS held FROM worker_slot')).toEqual([{ held: 0 }])
+
+    // All runtimes retry independently against the same policy and memory sample.
+    available(4001) // 59.99% used: the first four waiters may acquire, despite simultaneous retries.
+    const resumed = await Promise.all(attempts.map(item => item.command('retry')))
+    expect(resumed.toSorted()).toEqual(['held', 'held', 'held', 'held', 'waiting'])
+    expect(rows("SELECT seq,pid FROM worker_slot WHERE state='held' ORDER BY seq")).toEqual(queued.slice(0, 4))
+    const waiter = attempts[resumed.indexOf('waiting')]!
+    const holder = attempts[resumed.indexOf('held')]!
+
+    available(1000) // Pressure may rise after admission. Existing Workers must remain valid.
+    expect(await Promise.all(attempts.map(item => item.command('retry')))).toEqual(resumed)
+    expect(await holder.command('release')).toBe('released')
+    expect(await waiter.command('retry')).toBe('waiting') // A free seat alone is insufficient.
+    expect(rows('SELECT count(slot) AS held FROM worker_slot')).toEqual([{ held: 3 }])
+
+    available(6000)
+    expect(await waiter.command('retry')).toBe('held')
+    expect(rows('SELECT count(slot) AS held FROM worker_slot')).toEqual([{ held: 4 }])
+    expect(rows('SELECT seq,pid FROM worker_slot ORDER BY seq').filter(row => row.pid === waiter.child.pid))
+      .toEqual(queued.filter(row => row.pid === waiter.child.pid))
+  } finally {
+    await Promise.all(children.filter(child => child.exitCode === null && child.signalCode === null).map(async child => {
+      const ended = once(child, 'exit'); child.kill('SIGKILL'); await ended
+    }))
+  }
+}, 15_000)

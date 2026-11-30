@@ -7,14 +7,18 @@ from pathlib import Path
 import sqlite3
 
 
+def validate_policy(limit, memory_limit_percent):
+    if type(limit) is not int or not 1 <= limit <= 16:
+        raise ValueError("Worker limit must be an integer from 1 to 16")
+    if memory_limit_percent is not None and (type(memory_limit_percent) is not int or not 1 <= memory_limit_percent <= 99):
+        raise ValueError("Memory threshold must be an integer from 1 to 99")
+
+
 def configure(path, *, limit=None, memory_limit_percent=None, disable_memory_limit=False):
     path = Path(path)
     if not path.is_absolute():
         raise ValueError("Worker pool must be an absolute path")
-    if limit is not None and (type(limit) is not int or not 1 <= limit <= 16):
-        raise ValueError("Worker limit must be an integer from 1 to 16")
-    if memory_limit_percent is not None and (type(memory_limit_percent) is not int or not 1 <= memory_limit_percent <= 99):
-        raise ValueError("Memory threshold must be an integer from 1 to 99")
+    validate_policy(2 if limit is None else limit, memory_limit_percent)
     if disable_memory_limit and memory_limit_percent is not None:
         raise ValueError("Specify a memory threshold or disable it, not both")
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)) as db:
@@ -25,6 +29,8 @@ def configure(path, *, limit=None, memory_limit_percent=None, disable_memory_lim
                 raise ValueError("Capacity policy is not initialized; deploy and start the updated runtimes first")
             next_limit = row[0] if limit is None else limit
             threshold = None if disable_memory_limit else row[1] if memory_limit_percent is None else memory_limit_percent
+            # Validate retained fields too: a partial update must not report an unusable stored policy as successful.
+            validate_policy(next_limit, threshold)
             db.execute("UPDATE worker_capacity SET limitValue=?,memoryLimitPercent=? WHERE id=1", (next_limit, threshold))
             db.commit()
             return {"limit": next_limit, "memoryLimitPercent": threshold}

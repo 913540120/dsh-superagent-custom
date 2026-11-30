@@ -81,6 +81,36 @@ class ParallelProjects(unittest.TestCase):
         with patch.object(Path, "read_text", side_effect=OSError("unavailable")):
             self.assertTrue(manager.worker_memory_status(60)["blocked"])
 
+    def test_machine_pool_policy_and_counts_share_one_read_snapshot(self):
+        path = self.base / "pool.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""CREATE TABLE worker_slot(slot INTEGER, seen INTEGER);
+                CREATE TABLE worker_capacity(id INTEGER PRIMARY KEY,limitValue INTEGER,memoryLimitPercent INTEGER);
+                INSERT INTO worker_capacity VALUES(1,2,NULL);
+                INSERT INTO worker_slot VALUES(1,0),(2,0);""")
+        original_connect = sqlite3.connect
+        changed = []
+
+        def concurrent_change(statement):
+            if "SELECT count(slot)" in statement and not changed:
+                changed.append(True)
+                with closing(original_connect(path)) as writer, writer:
+                    writer.execute("UPDATE worker_capacity SET limitValue=4 WHERE id=1")
+                    writer.execute("INSERT INTO worker_slot VALUES(3,0)")
+
+        def traced_connection(*args, **kwargs):
+            db = original_connect(*args, **kwargs)
+            db.set_trace_callback(concurrent_change)
+            return db
+
+        with patch.object(manager, "WORKER_POOL", str(path)), patch.object(manager.sqlite3, "connect", side_effect=traced_connection):
+            self.assertEqual(manager.global_workers(), {"limit": 2, "running": 2, "queued": 0})
+        self.assertEqual(changed, [True])
+        with closing(original_connect(path)) as db:
+            self.assertEqual(db.execute("SELECT limitValue FROM worker_capacity").fetchone(), (4,))
+            self.assertEqual(db.execute("SELECT count(slot) FROM worker_slot").fetchone(), (3,))
+
     def test_memory_status_accepts_trailing_whitespace_and_safe_integer_boundary(self):
         samples = (("MemTotal: 1000 kB \t\nMemAvailable: 400 kB\t\n", 60),
                    ("MemTotal: 9007199254740991 kB\nMemAvailable: 0 kB\n", 100))
