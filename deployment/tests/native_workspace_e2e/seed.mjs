@@ -32,7 +32,9 @@ export async function apply(ctx) {
     session.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
   if (!session.snapshotEvents().some(event => event.type === 'user/message')) {
-    writeTurn(1, 'Read the ' + label + ' workspace.', 'The **' + label + ' native result** refers to `README.md`.')
+    const history = Array.from({ length: 28 }, (_, index) =>
+      `Historical ${label} workspace note ${index + 1}. This offline paragraph makes the original conversation scrollable; it does not execute a task.`).join('\n\n')
+    writeTurn(1, 'Read the ' + label + ' workspace.', 'The **' + label + ' native result** refers to `README.md`.\n\n' + history)
     await ctx.sessionPersistence.flush()
   }
   await writeFile(join(process.env.HOME, label + '-seed.json'), JSON.stringify({

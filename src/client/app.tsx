@@ -203,10 +203,17 @@ export function App({ t, openSession, deploymentForm, registerWorkspaceSidebar }
   }
   const select = (project: Project) => {
     setLocation({ projectId: project.runtime?.primary ? undefined : project.repositoryId, route: HOME, stack: [] })
-    clients.select(project.repositoryId)
+    void clients.selectProject(project)
   }
   const selected = catalog?.projects.find(project => location.projectId ? project.repositoryId === location.projectId : project.runtime?.primary)
+  useEffect(() => {
+    if (!catalog || !clients.initialProject.current) return
+    const previous = clients.initialProject.current; clients.initialProject.current = undefined
+    if (selected?.repositoryId === previous) void clients.selectProject(selected)
+  }, [catalog, selected?.repositoryId])
   const embedded = catalog?.mode === 'parallel' && !!selected
+  const activeFrame = clients.frames.find(frame => frame.project.repositoryId === clients.active && frame.phase === 'opened')
+  const selectedSessionId = activeFrame ? new URLSearchParams(activeFrame.hash.slice(1)).get('session') ?? undefined : undefined
   const open = async (sessionId: string, ticketId?: string) => {
     if (embedded) await clients.open(selected!, sessionId, ticketId)
     else await openSession(sessionId)
@@ -214,6 +221,7 @@ export function App({ t, openSession, deploymentForm, registerWorkspaceSidebar }
   return <div className="dt-project-shell">
     <PanelProvider key={location.projectId ?? 'primary'} projectId={location.projectId} viewProject={viewProject}
       t={t} openSession={open} embeddedSessions={embedded} conversationProjectId={selected?.repositoryId} navigate={navigate} back={back}
+      selectedSessionId={selectedSessionId}
       backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
       <ProjectNavigation catalog={catalog} onCatalog={setCatalog} onSelect={select} clients={clients} />
       {(location.projectId || embedded) && registerWorkspaceSidebar && <WorkspaceSidebarBinding register={registerWorkspaceSidebar} />}
