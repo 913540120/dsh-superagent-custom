@@ -5,7 +5,7 @@ import { classifyProjectIntent } from '../../src/sources/feishu-project-intent.t
 import { feishuTrigger } from '../../src/sources/feishu-trigger.ts'
 
 const primary = SharedFeishuRouting.open(), target = SharedFeishuRouting.open()
-const owner = '913540120/'
+const owner = 'example-org/'
 const tft = owner + 'tftagent', sdk = owner + 'agentarts-sdk-python', playground = owner + 'superagent-playground'
 function send(message, text, parent) {
   primary.route(feishuTrigger({ chat_id: 'oc_shared', chat_type: 'group', sender_type: 'user', sender_id: 'ou_person',

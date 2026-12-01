@@ -56,12 +56,14 @@ def allowed_people(settings):
 
 def project_people(state):
     try:
+        if state == switch.ORIGINAL:
+            switch.original_state()
         if state.exists():
             configured = project_settings(state)
             if not never_bound(configured):
                 return allowed_people(configured)
         # Newly provisioned or never-bound projects adopt the template's existing human allowlist.
-        return allowed_people(project_settings(switch.ORIGINAL))
+        return allowed_people(project_settings(switch.original_state()))
     except (ValueError, OSError, sqlite3.Error, KeyError):
         return []
 
@@ -190,9 +192,10 @@ def valid_chat(value):
 
 
 def list_chats():
+    bot_id = switch.identity().require_feishu()
     identity = switch.command([switch.LARK, "api", "GET", "/open-apis/bot/v3/info",
                                "--as", "bot", "--format", "ndjson"], "Feishu bot identity")
-    if not any(value.get("bot", {}).get("open_id") == switch.FEISHU_BOT for value in json_values(identity)):
+    if not any(value.get("bot", {}).get("open_id") == bot_id for value in json_values(identity)):
         raise ValueError("飞书 CLI 使用的机器人与部署身份不符。")
     result = switch.command([switch.LARK, "im", "+chat-list", "--as", "bot", "--page-all",
                              "--format", "json"], "Feishu joined chats", timeout=60)
@@ -572,6 +575,7 @@ class Controller:
         return self.status(str(repo_id), details=True)
 
     def start(self, repository):
+        switch.identity()  # Refuse missing identity before recording or launching any operation.
         if not switch.valid_slug(repository):
             raise ValueError("请输入 owner/repo 格式的仓库。")
         project = self.registry.project(repository)

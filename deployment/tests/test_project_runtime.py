@@ -9,11 +9,14 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import project_runtime as runtime
 import project_service as manager
-from test_repository_switch import make_source
+from test_repository_switch import IDENTITY, make_source
 
 
 class ParallelProjects(unittest.TestCase):
     def setUp(self):
+        identity = patch.object(manager.switch, "identity", return_value=IDENTITY)
+        identity.start()
+        self.addCleanup(identity.stop)
         temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
@@ -282,7 +285,7 @@ class ParallelProjects(unittest.TestCase):
     def test_wrong_listener_identity_is_never_included_as_online(self):
         state = manager.switch.locations("org/b", 20)[0]
         fake = {"paused": False, "setup": {"machine": {"stateDir": str(state)}, "problem": None,
-                "accounts": {"agent": manager.switch.BOT, "repository": "org/a"}},
+                "accounts": {"agent": IDENTITY.github_agent, "repository": "org/a"}},
                 "health": {"runtime": {"state": "ready"}}}
         with patch.object(manager.switch, "state_api", return_value=fake):
             self.assertIsNone(manager.ready_view(runtime.FIRST_PORT, state, "org/b"))
