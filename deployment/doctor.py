@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 
 from configure_worker_capacity import validate_policy
 from deployment_identity import load_identity
-from repository_state import project_settings, snapshot_config, validate_target
+from repository_state import _read_db, project_settings, snapshot_config, validate_target
 from switch_repository import LocalResponse
 
 
@@ -64,6 +64,39 @@ def read_rows(path, query):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute(query)]
+
+
+def is_initial_store(state):
+    """Accept only a complete, untouched Store before its first settings save.
+
+    Runtime writes schema/master-id on startup, while Store.settings() serves
+    in-memory defaults. Missing snapshots in any used or incomplete database
+    must remain an error; checking one read transaction also avoids mixed reads.
+    """
+    columns = {
+        "trigger": "id,value,at", "disposition": "id,value", "thread": "key,value",
+        "ticket": "id,value", "decision": "id,thread,value", "outbox": "id,value",
+        "trigger_thread": "thread,id,at,human", "effect": "kind,key,value,seq,generation,attempts,error,due,since",
+    }
+    with _read_db(state) as db:
+        if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
+            return False
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
+        if tables != {"kv", *columns}:
+            return False
+        for table, fields in columns.items():
+            # Selecting actual Store columns rejects an empty but incomplete schema.
+            if db.execute(f'SELECT {fields} FROM "{table}" LIMIT 1').fetchone() is not None:
+                return False
+        for key, encoded in db.execute("SELECT key,value FROM kv"):
+            if key == "schema":
+                continue  # _read_db already requires the supported schema version.
+            if key != "master-id":
+                return False
+            value = json.loads(encoded)
+            if not isinstance(value, str) or not value.startswith("orchestrator-"):
+                return False
+        return True
 
 
 def block_value(text, plugin, key):
@@ -285,7 +318,15 @@ class Doctor:
         try:
             settings = project_settings(self.path(state)) if state else None
         except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
-            self.add("primary-settings", "fail", "Primary project settings are missing or unreadable.")
+            initial = False
+            if state and not managed:
+                try:
+                    initial = is_initial_store(self.path(state))
+                except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+                    pass
+            self.add("primary-settings", "pending" if initial else "fail",
+                     "Fresh empty Store is using default settings; save the first repository/account configuration in the panel."
+                     if initial else "Primary project settings are missing or unreadable.")
             settings = None
         repository = ((settings or {}).get("sources", {}).get("github", {}).get("config") or {}).get("repository")
         if state:

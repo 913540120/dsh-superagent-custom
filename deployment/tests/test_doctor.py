@@ -110,6 +110,28 @@ class DoctorChecks(unittest.TestCase):
             db.execute("CREATE TABLE IF NOT EXISTS worker_capacity(id INTEGER PRIMARY KEY,limitValue INTEGER,memoryLimitPercent INTEGER)")
             db.execute("INSERT OR REPLACE INTO worker_capacity VALUES (1,?,?)", (limit, threshold))
 
+    def initial_store(self):
+        """SQLite shape from Store's first startup: no persisted settings snapshot."""
+        path = self.path(self.primary) / "orchestrator.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM kv")
+            db.executemany("INSERT INTO kv VALUES (?,?)", [("schema", "11"), ("master-id", '"orchestrator-fixture"')])
+            db.executescript("""
+                CREATE TABLE trigger(id TEXT PRIMARY KEY,value TEXT NOT NULL,at TEXT NOT NULL);
+                CREATE TABLE disposition(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE thread(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE ticket(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE decision(id TEXT PRIMARY KEY,thread TEXT NOT NULL,value TEXT NOT NULL);
+                CREATE TABLE outbox(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE trigger_thread(thread TEXT NOT NULL,id TEXT NOT NULL,at TEXT NOT NULL,human INTEGER NOT NULL,
+                                            PRIMARY KEY(thread,id));
+                CREATE TABLE effect(kind TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,seq INTEGER NOT NULL,
+                                    generation INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,
+                                    error TEXT NOT NULL DEFAULT '',due INTEGER NOT NULL,since TEXT NOT NULL,
+                                    PRIMARY KEY(kind,key));
+            """)
+        return path
+
     def registry(self, rows):
         with closing(sqlite3.connect(self.path(doctor.MANAGER + "/registry.sqlite"))) as db, db:
             db.execute("CREATE TABLE projects(repositoryId TEXT PRIMARY KEY,repository TEXT)")
@@ -170,6 +192,65 @@ class DoctorChecks(unittest.TestCase):
         self.assertEqual(checks["identity"], "pending")
         self.assertEqual(checks["models"], "pending")
         self.assertEqual(checks["feishu.primary"], "pass")
+
+    def test_real_empty_store_without_settings_snapshot_is_pending_and_unchanged(self):
+        path = self.initial_store()
+        before = path.read_bytes()
+        report = self.report()
+        self.assertEqual((report["stage"], report["exitCode"], report["baseInstalled"]), ("configuration-pending", 2, True))
+        self.assertEqual(self.checks(report)["primary-settings"], "pending")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_empty_store_exception_rejects_any_business_history(self):
+        path = self.initial_store()
+        for table in ("trigger", "disposition", "thread", "ticket", "decision", "outbox", "trigger_thread", "effect"):
+            with self.subTest(table=table):
+                with closing(sqlite3.connect(path)) as db, db:
+                    columns = db.execute(f'PRAGMA table_info("{table}")').fetchall()
+                    values = [0 if row[2] == "INTEGER" else "{}" for row in columns]
+                    db.execute(f'INSERT INTO "{table}" VALUES ({",".join("?" for _ in values)})', values)
+                self.assertFalse(doctor.is_initial_store(path.parent))
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(f'DELETE FROM "{table}"')
+
+    def test_missing_settings_with_history_is_reported_as_failure(self):
+        path = self.initial_store()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO ticket VALUES ('previous-ticket','{}')")
+        report = self.report()
+        self.assertEqual(report["exitCode"], 1)
+        self.assertEqual(self.checks(report)["primary-settings"], "fail")
+
+    def test_incomplete_settings_history_and_source_cursors_are_not_initial_defaults(self):
+        path = self.initial_store()
+        for key, value in (("settings-revision", "1"), ("settings-version:1", '{}'),
+                           ("settings-block-revision:policy", "1"), ("github-cursor:1", '"old-cursor"'),
+                           ("prompt-revision", "3")):
+            with self.subTest(key=key):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("INSERT INTO kv VALUES (?,?)", (key, value))
+                self.assertFalse(doctor.is_initial_store(path.parent))
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("DELETE FROM kv WHERE key=?", (key,))
+
+    def test_missing_business_table_is_not_an_empty_initialized_store(self):
+        path = self.initial_store()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE decision")
+        report = self.report()
+        self.assertEqual(self.checks(report)["primary-settings"], "fail")
+
+    def test_damaged_sqlite_is_not_downgraded_to_pending(self):
+        path = self.initial_store()
+        path.write_bytes(b"not a SQLite database")
+        report = self.report()
+        self.assertEqual(self.checks(report)["primary-settings"], "fail")
+
+    def test_managed_project_missing_snapshot_is_not_a_fresh_install(self):
+        self.ready()
+        self.initial_store()
+        report = self.report()
+        self.assertEqual(self.checks(report)["primary-settings"], "fail")
 
     def test_github_only_primary_can_be_locally_ready_without_feishu(self):
         self.ready()
