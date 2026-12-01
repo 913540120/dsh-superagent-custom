@@ -27,6 +27,6 @@ GitHub Actions 运行不需要生产凭据的应用和部署回归。测试应�
 
 ## 版本与发布
 
-`0.1.0-alpha.1` 是首个公开预览版的候选版本号。候选分支、合并到主分支、创建 Release 和上线服务是不同状态；任何一项完成都不能替代其他项的验收。`package.json` 保留 `private: true` 防止误发 npm，这不影响 GitHub 开源。
+`0.1.0-alpha.1` 是首个公开的开发者预览版本。候选分支、合并到主分支、创建 Release 和上线服务是不同状态；任何一项完成都不能替代其他项的验收。`package.json` 保留 `private: true` 防止误发 npm，这不影响 GitHub 开源。
 
 发布前完成 [首发准备记录](docs/reviews/2026-12-01-open-source-readiness.md) 中适用的检查，保留与构建对应的提交和测试证据。Git 历史、PR/Issue、Actions 日志与附件应分别检查；扫描器通过不代表所有隐私或安全风险已排除。不要为清理记录而重写上游版权或未经协调地强推共享分支。
