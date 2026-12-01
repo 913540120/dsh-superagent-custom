@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import sqlite3
+from contextlib import closing
 from functools import lru_cache
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -46,6 +48,27 @@ def original_state():
     if repo_of(ORIGINAL).lower() != original.repository.lower():
         raise ValueError("The original state does not belong to the configured originalProject repository.")
     return ORIGINAL
+
+
+def template_state():
+    """Use a verified primary project; legacy directory adoption remains explicit."""
+    if identity().original_project is not None:
+        return original_state()
+    primary = snapshot_config(PROFILE)[1]
+    if primary.parent != STATES or not re.fullmatch(r"github-[1-9][0-9]{0,18}", primary.name):
+        raise ValueError("Initialize and register a numeric-ID primary project before adding projects.")
+    repo_id = primary.name.removeprefix("github-")
+    repository = repo_of(primary)
+    registry = HOME / ".dsh/project-manager/registry.sqlite"
+    try:
+        with closing(sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT repository FROM projects WHERE repositoryId=?", (repo_id,)).fetchone()
+    except sqlite3.Error:
+        raise ValueError("Register the initialized primary project before using it as a template.") from None
+    if not row or row[0].lower() != repository.lower():
+        raise ValueError("The primary state and registered repository identity do not match.")
+    validate_target(primary, repository, HOME / "src" / primary.name, HOME / "workspaces" / primary.name)
+    return primary
 
 
 def command(argv, label, timeout=40):

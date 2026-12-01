@@ -135,7 +135,7 @@ class DeploymentIdentity(unittest.TestCase):
                     switch.locations(ORIGINAL, 42)
                 self.assertEqual(manager.project_people(original), [])
 
-    def test_missing_legacy_adoption_is_rejected_before_clone_or_state_creation(self):
+    def test_missing_primary_template_is_rejected_before_clone_or_state_creation(self):
         original = self.root / "original"
         make_source(original)
         new = self.root / "new"
@@ -144,7 +144,7 @@ class DeploymentIdentity(unittest.TestCase):
                 patch.object(switch, "locations", return_value=(new, self.root / "clone", self.root / "work")), \
                 patch.object(switch, "inspect_repository", return_value=("team/new", 42)), \
                 patch.object(switch, "clone_repo") as clone:
-            with self.assertRaisesRegex(ValueError, "originalProject explicitly"):
+            with self.assertRaisesRegex(ValueError, "profile"):
                 runtime.prepare({"repository": "team/new", "repositoryId": "42", "chatId": "oc_new", "chatName": "New"},
                                 runtime.FIRST_PORT, original)
             clone.assert_not_called()

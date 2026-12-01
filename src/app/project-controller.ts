@@ -20,7 +20,7 @@ const shared = z.object({
 }).strict()
 const configure = select.extend({
   chatId: chatId.nullable(), shared: shared.nullable(), revision: z.string().min(1).max(128).nullable(),
-}).strict().refine(value => value.chatId !== null || value.shared !== null, 'Select a dedicated or shared chat')
+}).strict()
   .refine(value => !value.shared || value.shared.chatId !== value.chatId, 'Select different shared and dedicated chats')
 
 /** An operator-visible validation, conflict, or availability error returned by the project controller. */

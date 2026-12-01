@@ -78,3 +78,6 @@ jobs:
 
       - name: Deployment tests (no skipped tests)
         run: python3 scripts/check-deployment.py
+
+      - name: Installer shell syntax
+        run: bash -n deployment/install-ubuntu.sh

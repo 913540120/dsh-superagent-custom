@@ -63,7 +63,7 @@ def project_people(state):
             if not never_bound(configured):
                 return allowed_people(configured)
         # Newly provisioned or never-bound projects adopt the template's existing human allowlist.
-        return allowed_people(project_settings(switch.original_state()))
+        return allowed_people(project_settings(switch.template_state()))
     except (ValueError, OSError, sqlite3.Error, KeyError):
         return []
 
@@ -547,16 +547,25 @@ class Controller:
             raise ValueError("项目设置版本无效，请刷新后重试。")
         manifest = routing_manifest()
         shared = validate_shared(shared, manifest)
-        if not chat_id and not shared:
-            raise ValueError("请至少选择一个专属群或已有共享群。")
         if manifest and manifest["chatId"] == chat_id:
             raise ValueError("共享群不能作为任何项目的专属群。")
         slug, repo_id = switch.inspect_repository(repository)
-        chats = {row["chatId"]: row for row in list_chats()}
+        chats = {row["chatId"]: row for row in list_chats()} if chat_id or shared else {}
         if any(selected and selected not in chats for selected in (chat_id, shared and shared["chatId"])):
             raise ValueError("机器人未加入所选群，请检查群机器人后刷新列表。")
         state, clone, workspace = switch.locations(slug, repo_id)
         with switch_lock():
+            primary = snapshot_config(switch.PROFILE)[1]
+            if not chat_id and not shared:
+                # The bootstrap CLI can register a GitHub-only primary before
+                # the operator has created a Feishu app. It cannot use this to
+                # silently unbind an existing Feishu project or provision a
+                # satellite whose source setup is still missing.
+                if state != primary or not state.exists():
+                    raise ValueError("无飞书群时只能登记已初始化的主项目。附属项目请选择专属群或已有共享群。")
+                configured = project_settings(state)
+                if not never_bound(configured):
+                    raise ValueError("已有飞书配置的项目不能通过无群初始化移除绑定。")
             rows = self.registry.project_runtime_rows(str(repo_id))
             historical = rows[0]["chatId"] if rows else None
             if state.exists():
@@ -571,7 +580,7 @@ class Controller:
             if shared and not set(shared["allowedUsers"]).issubset(available):
                 raise ValueError("所选人员缺少项目飞书授权。请刷新名单，或在项目的飞书派活策略中先授权。")
             self.registry.configure(slug, repo_id, chats.get(chat_id), shared, revision, manifest,
-                                    primary=state == snapshot_config(switch.PROFILE)[1])
+                                    primary=state == primary)
         return self.status(str(repo_id), details=True)
 
     def start(self, repository):

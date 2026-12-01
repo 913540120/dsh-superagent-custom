@@ -139,7 +139,9 @@ it('rejects malformed global onboarding before forwarding to the deployment cont
     const route = 'projects/configure'
     const draft = { repository: 'owner/project', chatId: null, revision: null,
       shared: { chatId: 'oc_group', description: 'Example client', signals: ['example'], allowedUsers: ['ou_user'] } }
-    for (const invalid of [{ ...draft, shared: null }, { ...draft, repository: '../project' }, { ...draft, chatId: 'oc_group' },
+    // A null/null binding is valid for first-primary GitHub-only bootstrap;
+    // the deployment controller verifies the primary state and refuses unbinding.
+    for (const invalid of [{ ...draft, repository: '../project' }, { ...draft, chatId: 'oc_group' },
       { ...draft, shared: { ...draft.shared, allowedUsers: [] } }, { ...draft, socketPath: '/tmp/socket' }]) {
       expect((await call('POST', route, invalid)).status).toBe(400)
     }
