@@ -1,39 +1,66 @@
-# dsh-superagent
+# dsh-superagent · 社区多项目扩展
 
-> **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
->
-> We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
+在一个飞书共享群中给多个 GitHub 项目派单，让每张工单保留自己的工作区和上下文，并在同一面板中查看原生 Worker 会话。
 
-dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
+本项目是 [DeepSeek 开源 SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype)的社区扩展，运行于 [DeepSeek Harness](https://www.deepseek.com/en/harness/)。上游提供了工单、Router、Worker、GitHub / 飞书来源等基础实现；本分支的多项目运行、共享群选仓、全机并发管理与项目工作区体验由社区维护。**这不是 DeepSeek 官方产品，也不代表技术报告中的全部设计已经实现。**
 
-It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
+> **版本：`0.1.0-alpha.1` 社区开发者预览版。** 功能基线来自 `431034f`，其文件内容与此前部署并验收的 `b26d86e` 一致；首发整理的改动、验证与限制见 [CHANGELOG](CHANGELOG.md)。完整的空服务器安装流程暂未提供，不能把源码可构建理解为已经支持一键部署。公开源码和发布版本不会自动升级现有服务器。
 
-## Setup
+## 已实现的功能
 
-Setup has many steps, so an agent does it with you. Ask your coding agent:
+- **多个项目同时在线**：面板登记仓库，管理各项目接单状态；查看另一个项目不暂停正在运行的任务。
+- **飞书共享群派单**：可以明确写项目名，也可以根据任务内容和项目描述自动选仓；不明确时先在原话题询问，再建单。
+- **原话题持续跟进**：话题绑定项目与工单，追问沿用原 Worker 会话；仓库工作树、工单记录和对话状态按项目分别保存。
+- **全机 Worker 调度**：跨项目共享可配置的并发上限，同时遵守各项目上限；名额不足时排队，释放后自动继续。可以按 Linux 可用内存设置新 Worker 启动门槛。
+- **同页原生会话**：切换项目时，侧栏工作区与原生 DSH 对话一起切换，保留已有会话、草稿和阅读位置。
+- **执行与追踪**：保留上游 GitHub 接单、执行报告、失败重试、暂停与停止等能力；补充共享群派单回执、只读任务完成状态及实际 HEAD 核验。
 
-> Read SETUP.md in this repository and set up dsh-superagent with me.
+## 适用范围与已知限制
 
-It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows.
+适合愿意阅读部署代码的个人或可信小团队自托管试用。先读 [SECURITY.md](SECURITY.md)。
 
-## Documentation
+- Worker 以服务用户身份执行 shell，使用 `danger-full-access`。项目工作区和会话的分离**不是容器或多租户安全隔离**；不要放入不可信用户、仓库或其他账户的机密。
+- 管理面板面向回环地址与 SSH 隧道访问，不提供公网多用户登录、按用户的项目权限或计费系统。不要直接作为公网托管服务发布。
+- 共享群的首次建立仍需管理员配置。面板可以把新项目接入**已有的共享群**，尚不是任意创建、删除和管理多个共享群的完整控制台。
+- 一张工单属于一个仓库。跨仓联合任务、任务依赖调度和项目级长期知识库尚未实现。
+- 面板直接发消息与飞书原话题续接的流程尚未完全统一。要恢复已结束工单并在飞书收取结果，请在原飞书话题追问。
+- 内存百分比是**新 Worker 的启动门槛**，不是运行中任务的硬上限；已有编译、测试或后台进程仍可能继续增加内存。配置允许的并发数不代表机器一定承受得住。
+- 自动选仓和任务完成质量受模型影响，不能保证每次判断正确；需要人工审查重要变更。历史记录的自动保留期限和清理策略仍待完善。
 
-Read the numbered documents in order; each builds only on the ones before it.
+后续工作记录在 [docs/NEXT.md](docs/NEXT.md)。
 
-- [000 Philosophy](docs/000-philosophy.md)
-- [001 Domain model](docs/001-domain.md)
-- [002 Authorization](docs/002-authorization.md)
-- [003 Execution](docs/003-execution.md)
-- [004 Prompts](docs/004-prompts.md)
-- [005 Panel](docs/005-panel.md)
-- [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
-- [007 Architecture](docs/007-architecture.md)
-- [008 Cookbook](docs/008-cookbook.md): adding a Source
+## 使用与部署状态
 
-## Development
+当前多项目实现包含 DSH 插件、Python 项目控制器、systemd 服务、独立 CLI 身份及持久化状态。安装插件本身不会自动部署这些组件。
 
-`pnpm check` runs the typecheck, the tests and the build.
+| 文档 | 适用范围 |
+| --- | --- |
+| [多项目使用与运维](deployment/PARALLEL_PROJECTS.md) | 已具备多项目部署的环境：登记项目、共享群配置、工作区与容量策略 |
+| [回退与数据恢复](deployment/ROLLBACK.md) | 如何制定与具体部署匹配的回退方案；不是可直接照抄的恢复脚本 |
+| [SETUP](SETUP.md)、[006 Deployment](docs/006-deployment.md) | 保留的上游单实例参考；不能据此完成本分支的多项目安装 |
+| [007 Architecture](docs/007-architecture.md) | 源码结构、状态模型、执行和恢复机制 |
 
-## License
+当前功能基线使用 **Ubuntu 24.04、Node.js 24.22.3、Python 3.12.3、pnpm 11.7.0 和 DSH 宿主 `0.2.1-rc.3`**。构建使用的 DSH SDK / 类型依赖锁在 `0.2.1-alpha.2`；宿主版本与开发依赖是不同层，不能互换。精确约束以 `package.json` 和 `pnpm-lock.yaml` 为准。原生会话适配依赖 DSH 的接口和页面结构，升级宿主后需要重新运行浏览器验收。Windows 可以作为 SSH / 浏览器客户端，不代表多项目服务已支持原生 Windows 部署。
 
-[MIT](LICENSE)
+已有部署升级也需要核对控制器、systemd 配置和身份配置，不能只替换插件目录。首发整理版本的生产升级尚未执行；不要自动覆盖正在使用的 profile 或状态数据库。
+
+## 开发与验证
+
+在符合依赖要求的源码检出目录中运行：
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check:all
+```
+
+`pnpm check:all` 包含类型检查、应用测试、构建及严格的部署测试；部署测试要求 Linux 且不允许跳过。真实浏览器验收是独立检查，具体要求见 [验证说明](.github/TESTING.md)。这些命令不会创建生产部署。
+
+功能基线 `b26d86e` 曾在 Ubuntu 环境通过 1,321 项应用测试、43 项部署测试、类型检查和构建，并完成两仓并行、话题续接、页面往返及内存门槛的相关验证。**这些是基线的结果，不代表本次首发整理已经完成同样的全量或生产验收。** 内存边界测试使用隔离样本，没有刻意耗尽生产内存。首发候选的具体结果见 [准备记录](docs/reviews/2026-12-01-open-source-readiness.md)。
+
+参与开发请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 上游资料与许可
+
+保留上游的 [Philosophy](docs/000-philosophy.md)、[Domain model](docs/001-domain.md)、[Authorization](docs/002-authorization.md)、[Execution](docs/003-execution.md)、[Prompts](docs/004-prompts.md)、[Panel](docs/005-panel.md) 和 [Cookbook](docs/008-cookbook.md) 供理解原型设计；具体多项目行为以本分支代码及多项目文档为准。
+
+项目沿用 [MIT 许可证](LICENSE)，保留上游版权与许可声明。DeepSeek、DeepSeek Harness 相关名称和标识属于其原权利方；社区扩展不表示官方认可或背书。

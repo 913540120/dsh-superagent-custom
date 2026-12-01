@@ -11,11 +11,14 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import project_service as projects
 import repository_state as state
-from test_repository_switch import make_source
+from test_repository_switch import IDENTITY, make_source
 
 
 class ProjectRegistration(unittest.TestCase):
     def setUp(self):
+        identity = mock.patch.object(projects.switch, "identity", return_value=IDENTITY)
+        identity.start()
+        self.addCleanup(identity.stop)
         tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
@@ -89,7 +92,7 @@ class ProjectRegistration(unittest.TestCase):
 
     def test_cli_chat_pages_use_ids_even_with_duplicate_names(self):
         response = '{}\n{"items":[{"chat_id":"oc_a","name":"同名群"}]}\n{"items":[{"chat_id":"oc_b","name":"同名群"}]}'
-        identity = json.dumps({"bot": {"open_id": projects.switch.FEISHU_BOT}})
+        identity = json.dumps({"bot": {"open_id": IDENTITY.feishu_bot_id}})
         with mock.patch.object(projects.switch, "command", side_effect=[identity, response]):
             self.assertEqual(projects.list_chats(), [self.a, self.b])
         with mock.patch.object(projects.switch, "command", return_value='{"bot":{"open_id":"another"}}'):

@@ -24,7 +24,7 @@ import repository_state
 class SharedPanelContract(unittest.TestCase):
     def test_adding_third_project_by_http_reaches_live_router_and_preserves_old_topics(self):
         chat = {"chatId": "oc_shared", "chatName": "SuperAgent 多项目群"}
-        tft, sdk, third = ["913540120/" + n for n in ("tftagent", "agentarts-sdk-python", "superagent-playground")]
+        tft, sdk, third = ["example-org/" + n for n in ("tftagent", "agentarts-sdk-python", "superagent-playground")]
         people = ["ou_person"]
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             directory = Path(tmp)

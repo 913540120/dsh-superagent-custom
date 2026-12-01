@@ -1,6 +1,8 @@
 # 006 Deployment
 
-Use this guide to install, configure and operate dsh-superagent. It covers accounts, startup checks, upgrades and troubleshooting, building on [001 Domain model](001-domain.md) through [005 Panel](005-panel.md).
+> **Scope for the community fork:** this is a retained single-instance reference, not an end-to-end installer for the multi-project extension. It does not provision the project controller, systemd instances, global Worker pool, shared Feishu routing or deployment identity. The fresh-server installation workflow is not yet provided. Read the repository README and `deployment/PARALLEL_PROJECTS.md` first. The open-source release branch is a candidate, not a production deployment.
+
+Use the sections below to understand single-instance accounts, startup checks, upgrades and troubleshooting, building on [001 Domain model](001-domain.md) through [005 Panel](005-panel.md). Review each command against the intended environment; do not apply the profile-creation or replacement steps to an existing managed installation.
 
 ## What runs
 
@@ -20,7 +22,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ## Prerequisites
 
-- Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
+- Community candidate target: Ubuntu 24.04, Node.js 24, pnpm 11.7.0 and Python 3.12. The single-instance examples also use git and tmux; older Python or native Windows deployments are not validated by this guide.
 - GitHub CLI (`gh`) 2.48 or later. Source CLI fields must point to `gh` or `lark-cli` wrappers; the host relies on their subcommands and output formats.
 - A repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if that repository uses Git LFS.
 - A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
@@ -70,19 +72,19 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ## Install
 
-Run this block once, on a machine that has no `superagent` profile yet:
+This block illustrates the upstream single-instance workflow only. It is not a validated fresh-server installation path for the community multi-project candidate. It targets the recorded DSH host version; do not use it on an existing `superagent` profile:
 
 ```sh
 npm install -g @deepseek-ai/dsh@0.2.1-rc.3
 git clone <this repository> dsh-superagent && cd dsh-superagent
-pnpm install && pnpm build
+pnpm install --frozen-lockfile && pnpm build
 dsh superagent --from-default-profile web --dump-config > /dev/null
 dsh plugin --profile superagent add "link:$PWD"
 ```
 
-The pinned version above is public; other versions must satisfy `engines.dsh` in `package.json`.
+The host baseline is `0.2.1-rc.3`; the SDK/type packages in the development lockfile use `0.2.1-alpha.2`. These are different layers. Do not assume a newer DSH host is compatible with this fork's native conversation embedding; use the exact host version in `engines.dsh` and run integration checks before an upgrade.
 
-The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fifth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
+The `dsh superagent --from-default-profile` command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The `dsh plugin` command installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
 
 Run the profile-creation command only for a new installation. If the profile already exists, that command replaces it and deletes its `cordis.patch.yml`, including machine configuration. Do not use it for upgrades.
 
@@ -231,6 +233,10 @@ A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write s
 From an allowed GitHub account, open an Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. For Feishu, mention the bot in a configured chat.
 
 ## Upgrade
+
+For an existing community multi-project deployment, follow [multi-project release operations](../deployment/PARALLEL_PROJECTS.md#日常发布和真实验收) and [rollback planning](../deployment/ROLLBACK.md), including the deployment identity configuration required by this candidate. Do not apply the standalone tmux restart or hourly repair workflow to managed systemd instances. Upgrading only the plugin checkout does not install or update the controller and its supporting files.
+
+The steps below are retained as a standalone-instance reference. They are not a complete upgrade procedure for the community deployment.
 
 1. Wait until no Executor is in the middle of a turn.
 2. Back up `<stateDir>/orchestrator.sqlite`.

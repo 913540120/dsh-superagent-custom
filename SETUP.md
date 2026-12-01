@@ -1,6 +1,8 @@
 # SETUP
 
-Instructions for an agent that sets up dsh-superagent with its operator. If you are a person, ask your coding agent to read this file and follow it.
+> **社区扩展的适用范围：上游单实例参考，不是本分支的完整安装向导。** 本文保留原型的提问与配置流程，用于理解一个 DSH 实例如何接入一个仓库。它不会安装多项目控制器、systemd 实例、全机 Worker 池、共享群路由或部署身份配置。完整的空服务器安装流程暂缓提供。请先读 [README](README.md) 和 [多项目使用与运维](deployment/PARALLEL_PROJECTS.md)，不要直接让 Agent 执行下面全部步骤，也不要覆盖现有 profile。首发分支是尚未上线的候选。
+
+The following instructions are retained from the upstream single-instance setup. Apply them only after checking which parts match the intended deployment; they do not install the complete community multi-project extension. For an existing community deployment, follow [multi-project operations](deployment/PARALLEL_PROJECTS.md#日常发布和真实验收) and [rollback planning](deployment/ROLLBACK.md). The questions below can help collect requirements, but the tmux start/restart and hourly repair workflow is not the lifecycle of the managed systemd deployment.
 
 ## How to run the setup
 
@@ -24,9 +26,9 @@ command -v lark-cli
 grep -l -E 'id: dsh-superagent\b' "${DSH_HOME:-$HOME/.dsh}"/profiles/*/cordis.patch.yml 2>/dev/null
 ```
 
-- **Prerequisites:** Node.js 22.19+ or 24+, pnpm, git 2.32+, tmux, Python 3.8+, GitHub CLI 2.48+, and DSH within the `engines.dsh` range of `package.json`. A missing one becomes an item of the plan, not a question. DSH also needs a model provider; if the operator has never run DSH with a model, configuring one is an operator step.
+- **Prerequisites:** For this community candidate, target Ubuntu 24.04, Node.js 24, pnpm 11.7.0 and Python 3.12; also install git, tmux and GitHub CLI as required by the selected single-instance workflow. Use the exact DSH host compatibility declared in `package.json`, not a presumed compatible latest version. A missing requirement becomes an item of the plan, not a question. DSH also needs a model provider; if the operator has never run DSH with a model, configuring one is an operator step.
 - **Operator login:** the `gh api user` result is the operator's own GitHub login, used as the recommendation in question 5.
-- **Existing profile:** a profile with a `dsh-superagent` entry is an earlier setup: ask whether to continue it, keep its configuration, and read Upgrade in `docs/006-deployment.md`.
+- **Existing profile:** a profile with a `dsh-superagent` entry is an earlier setup. First identify whether it is a standalone upstream instance or a managed community deployment. Preserve its configuration. For a managed deployment, use [multi-project operations](deployment/PARALLEL_PROJECTS.md#日常发布和真实验收), including the deployment identity migration; do not run this setup's install/start or hourly repair steps against it. The Upgrade section in `docs/006-deployment.md` is only a standalone reference.
 
 ## 2. Questions
 
@@ -63,6 +65,8 @@ Do not ask about values with a good default; list them in the plan instead:
 Send one message, under 300 words: what will be installed, the accounts and CLIs, the settings to save, the operator steps, and the defaults. Ask for one confirmation.
 
 ## 4. Execute
+
+The following steps describe only a standalone instance. They do not provision the community controller, systemd instances, global worker pool or shared-group routing. Do not use them to upgrade an existing managed deployment or assume that completing them enables the full multi-project feature set.
 
 1. **Operator steps first.** Read the Accounts section of `docs/006-deployment.md`, write the CLI wrappers yourself, then send one message with what only the operator can do: create the agent account and, with auto-merge, sign a CLI in as the account that enables it, accept the repository invitation as the agent account, run `auth login` for each wrapper, and for Feishu create and publish the bot app and run the `config init` command with its secret. Wait until the operator says it is done, then check each login with `<wrapper> api user --jq .login`.
 2. **Install and start.** Follow the Install, Machine configuration, and Start and stop sections of `docs/006-deployment.md`. Skip the `git clone` of this repository: you are in its checkout. Clone the repository of question 2 if question 7 asked for a new clone. With an existing profile, skip the `dsh superagent --from-default-profile` command, which would replace the profile and delete its `cordis.patch.yml`, and edit that file instead of replacing it.

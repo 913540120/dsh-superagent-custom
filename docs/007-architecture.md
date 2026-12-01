@@ -200,7 +200,9 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 `prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. `workerSessionId(ticket.id)` derives the Session id.
 
-`WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
+`WorkerSlots` reserves a project's local capacity before a launch or a delivery that wakes an idle worker. A human message can use one local slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies that project's panel load.
+
+In managed multi-project deployments, `WorkerLeases` also acquires a `GlobalWorkerPool` seat before preparation, an idle Worker's wakeup or a direct native Worker turn. All project runtimes share one SQLite policy and allocation table. The initial policy is two seats with no memory gate; an administrator can configure 1–16 seats and an optional memory-use threshold. Admission samples Linux `MemAvailable` inside the allocation transaction. A full pool, memory at or above the threshold, or an unreliable sample holds new Workers in the queue; existing holders continue. The local human-message allowance never bypasses the global seat or memory checks. Lowering the limit does not evict running Workers. This is admission control, not a hard memory limit or OS isolation.
 
 Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
@@ -355,7 +357,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
-| `src/executor/global-worker-pool.ts` | `GlobalWorkerPool` coordinates two worker slots across project runtimes through SQLite, prioritizes waiting projects with fewer occupied slots, and recovers capacity after a runtime exits |
+| `src/executor/global-worker-pool.ts` | `GlobalWorkerPool` coordinates configurable worker slots and optional Linux memory admission across project runtimes through SQLite, prioritizes waiting projects with fewer occupied slots, and recovers capacity after a runtime exits |
 | `src/executor/worker-leases.ts` | `WorkerLeases` acquires a shared slot before a Ticket's worker starts and holds it until preparation, turns and background work finish |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -431,7 +433,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/global-worker-pool.spec.ts` | Competing project runtimes, queue order, cancellation and recovery after a worker process exits |
-| `tests/global-worker-execution.spec.ts` | A third Assignment starts when a slot opens, direct Session turns wait for capacity, and background work keeps its slot through a reload |
+| `tests/global-worker-execution.spec.ts` | Queued Assignments resume when a global seat and memory admission are available, direct Session turns use the same gate, and background work keeps its slot through a reload |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |

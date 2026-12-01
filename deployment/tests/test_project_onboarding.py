@@ -12,13 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import project_runtime as runtime
 import project_service as manager
 import repository_state as state
-from test_repository_switch import make_source
+from test_repository_switch import IDENTITY, make_source
 
 
 class PanelOnboarding(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(manager.switch, "identity", return_value=IDENTITY))
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])))
         self.template = self.root / "template"
         make_source(self.template)

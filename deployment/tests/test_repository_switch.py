@@ -12,11 +12,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import repository_state as state
+from deployment_identity import DeploymentIdentity, OriginalProject
 
 
 ORIGINAL = "team-one/app"
 DESTINATION = "team-two/app"
 DB_NAME = "orchestrator.sqlite"
+IDENTITY = DeploymentIdentity("fixture-agent", "ou_fixturebot",
+                              OriginalProject(ORIGINAL, Path("/home/superagent/src/initial-project")))
 
 
 def put(db, key, value):
@@ -272,12 +275,18 @@ class SwitchService(unittest.TestCase):
 
 
 class Preflight(unittest.TestCase):
+    def setUp(self):
+        import switch_repository as controller
+        self.identity = mock.patch.object(controller, "identity", return_value=IDENTITY)
+        self.identity.start()
+        self.addCleanup(self.identity.stop)
+
     def test_bot_without_push_permission_is_refused_before_clone(self):
         import switch_repository as controller
         info = {"id": 313, "full_name": DESTINATION, "default_branch": "main",
                 "permissions": {"pull": True, "push": False}}
         with mock.patch.object(controller, "command", side_effect=[
-            controller.BOT, json.dumps(info)
+            IDENTITY.github_agent, json.dumps(info)
         ]) as command:
             with self.assertRaisesRegex(ValueError, "writable"):
                 controller.inspect_repository(DESTINATION)
@@ -290,10 +299,10 @@ class Preflight(unittest.TestCase):
             old, new = root / "old", root / "new"
             make_source(old)
             view = {"setup": {"machine": {"stateDir": str(old)}, "problem": None,
-                              "accounts": {"agent": controller.BOT, "repository": ORIGINAL}},
+                              "accounts": {"agent": IDENTITY.github_agent, "repository": ORIGINAL}},
                     "health": {"runtime": {"state": "ready"}}, "load": {"running": 0, "queued": 0}}
             before = (old / DB_NAME).read_bytes()
-            with mock.patch.multiple(controller, ORIGINAL=old, PLAYGROUND=ORIGINAL,
+            with mock.patch.multiple(controller, ORIGINAL=old,
                     command=mock.Mock(return_value=controller.VERSION),
                     snapshot_config=mock.Mock(return_value=(b"profile", old)),
                     state_api=mock.Mock(return_value=view),

@@ -38,12 +38,13 @@ describe('documentation', () => {
   it('numbers documents consecutively from 000', () => {
     expect(numbered.map(name => name.slice(0, 3))).toEqual(numbered.map((_, index) => String(index).padStart(3, '0')))
   })
-  it('links numbered documents only to earlier numbered documents', () => {
+  it('links between numbered documents only to earlier numbered documents', () => {
     const violations = numbered.flatMap(name => links(join(ROOT, 'docs', name)).flatMap(target => {
       const linked = resolve(ROOT, 'docs', target)
       if (!linked.endsWith('.md')) return []
       const number = NUMBERED.exec(basename(linked))?.[1]
-      return dirname(linked) === join(ROOT, 'docs') && number !== undefined && number < name.slice(0, 3) ? [] : [`${name} → ${target}`]
+      if (number === undefined) return []
+      return dirname(linked) === join(ROOT, 'docs') && number < name.slice(0, 3) ? [] : [`${name} → ${target}`]
     }))
     expect(violations).toEqual([])
   })

@@ -1,107 +1,61 @@
-# 回退到一仓一群面板
+# 回退与数据恢复
 
-Git 标签是 `baseline/panel-v1-20261119`。生产切仓控制器会检查应用目录的 Git HEAD，必须等于上游提交 `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`。恢复后的目录应当是这个提交加上面板改动。直接在生产目录 checkout 标签会使切仓预检失败。
+本文是已有部署的回退方案模板，不是安装器，也不是可直接执行的恢复脚本。首个开源版本目前是候选，尚未上线；每次实际升级应生成属于该部署的版本清单和回退记录。不要照搬其他服务器的备份目录、Git 标签、仓库名或账号。
 
-下面用于恢复原服务器。命令在同一个 root Bash 会话运行。准备恢复目录可以提前完成，停服务放在最后。
+## 升级前准备
 
-### 1. 确认备份和数据版本
+先记录实际运行的版本，而不是只记录源码目录的 HEAD：核对主实例和每个附加实例加载的插件路径、构建产物、控制器文件、DSH 宿主、依赖版本，以及 systemd unit 和 drop-in。源码提交与正在加载的 release 目录可能不同。
 
-在 `/var/backups/superagent-projects/` 找到对应的 `panel-v1-20261119-*`。选择同一批次的 `runtime-files.tar.gz` 和 Git bundle。前者包含实际部署的改动、完整 `lib/`、控制器、systemd 配置以及 CLI 包装器。业务数据和登录凭据单独保管。
+在私有位置保存以下清单。下面都是占位符，不能直接作为路径或提交号使用。
 
-**在升级到下一版之前**，记录活跃项目、并行工单数、暂停状态和代表性工单。暂停并排空工单后，在一致的停机窗口留存 `/home/superagent/.dsh`、`src` 和 `workspaces` 的私有备份。跨机器恢复还需保存或重新配置 GitHub、飞书和模型凭据，并保持服务用户和绝对路径一致。确认磁盘能同时容纳候选版本和备份。
-
-若后续版本迁移了 SQLite、会话格式或项目登记结构，先在副本验证旧版本能读取它们。不能确认兼容时，应在停机窗口使用升级前的配套数据快照，保留升级后快照供对账。恢复旧数据会把升级后的新工单、回复和会话留在较新的快照里。
-
-### 2. 在独立目录重建
-
-以下命令使用这次基线快照的实际路径。
-
-```bash
-set -euo pipefail
-B=/var/backups/superagent-projects/panel-v1-20261119-ybjalk_u
-BUNDLE="$B/superagent-panel-v1.bundle"
-TAG=baseline/panel-v1-20261119
-BASE=8c32a9dc5d72c033816c6a8110b37f40cf94fba4
-LIVE=/home/superagent/dsh-superagent-prototype
-STAMP=$(date +%Y%m%d-%H%M%S)
-NEXT=$(mktemp -d /home/superagent/.panel-restore-XXXXXXXX)
-TMP=$(mktemp -d /var/backups/superagent-projects/.verify-XXXXXXXX)
-test -r "$BUNDLE"
-tar -xzf "$B/runtime-files.tar.gz" -C "$TMP"
-test -f "$TMP/app/lib/index.js"
-test -f "$TMP/deployment/project_service.py"
-chown superagent:superagent "$NEXT"
-as_agent() { runuser -u superagent -- env HOME=/home/superagent "$@"; }
-install -o superagent -g superagent -m 0600 "$BUNDLE" "$NEXT/offline.bundle"
-as_agent git -C "$NEXT" init -q
-as_agent git -C "$NEXT" bundle verify "$NEXT/offline.bundle"
-as_agent git -C "$NEXT" fetch "$NEXT/offline.bundle" "refs/tags/$TAG:refs/tags/$TAG"
-as_agent git -C "$NEXT" merge-base --is-ancestor "$BASE" "$TAG"
-as_agent git -C "$NEXT" checkout -q --detach "$BASE"
-mv "$NEXT/offline.bundle" "$TMP/verified.bundle"
-as_agent git -C "$NEXT" remote add origin https://github.com/deepseek-ai/dsh-superagent-prototype.git
-cp -a "$TMP/app/." "$NEXT/"
-chown -R superagent:superagent "$NEXT"
-as_agent pnpm --dir "$NEXT" install --frozen-lockfile
-test "$(as_agent git -C "$NEXT" rev-parse HEAD)" = "$BASE"
-for file in index client github-watch feishu-watch; do test -s "$NEXT/lib/$file.js"; done
-diff -qr "$TMP/app/lib" "$NEXT/lib"
+```json
+{
+  "releaseCommit": "<完整的已部署 Git 提交号>",
+  "previousCommit": "<已验证可回退的 Git 提交号>",
+  "runtimeVersion": "<实际 DSH 宿主版本>",
+  "pluginTarget": "<实际插件或 release 的绝对路径>",
+  "controllerSnapshot": "<本次控制器和 unit 快照的绝对路径>",
+  "stateSnapshot": "<一致性业务状态快照的绝对路径>",
+  "capacitySnapshot": "<排空后的全机 Worker 池快照路径>",
+  "onlineProjectIds": ["<GitHub 数字仓库 ID>"],
+  "intakeState": "<各项目升级前接单及暂停状态的记录>"
+}
 ```
 
-这条路径优先复用线上已编译产物。若需要验证从源码构建，可在独立的源码副本使用 Node.js 24.22.3、pnpm 11.7.0 运行 `pnpm install --frozen-lockfile` 和 `pnpm build`。安装依赖需要可用的包仓库或完整的 pnpm 缓存。原机 DSH 版本为 `0.2.1-rc.3`。
+同时备份：
 
-### 3. 在维护窗口切回
+- 构建产物、锁文件、控制器全部导入模块、服务配置、部署身份配置及 CLI 包装器。
+- 主项目和各附加项目的工单数据库、路由数据库、登记库、会话与实例存储。
+- clone、worktree、未提交修改及它们对应的 Git 元数据。
+- 模型、GitHub 与飞书凭据：通过部署者自己的私有备份或重新登录恢复，绝不进入 Git、公开附件或 Release 资产。
 
-在面板暂停接单，确认执行中、排队中工单与项目切换均已结束。记下当前 unit 和生效的 drop-in（`systemctl cat superagent superagent-projects.service superagent-projects.socket`）。若新版本增设了监听同一群或数据库的服务，先按该版本清单停用它们。检查 v2 独有的 drop-in，并将冲突项单独移出加载目录保存。
+运行中的 SQLite 文件不能只复制主文件而忽略 WAL。采用 SQLite 一致性备份方式，或在协调停机后复制完整状态；恢复前先验证快照可读取。备份位置不能与将要替换的运行目录重叠。
 
-```bash
-systemctl stop superagent-projects.socket superagent-projects.service superagent.service
-umask 077
-tar -C /home/superagent -czf "$TMP/pre-rollback-business.tar.gz" .dsh src workspaces
-tar -tzf "$TMP/pre-rollback-business.tar.gz" >/dev/null
-tar -C / -czf "$TMP/pre-rollback-services.tar.gz" \
-    etc/systemd/system \
-    home/superagent/.local/bin/gh-agent home/superagent/.local/bin/lark-bot
-```
+## 数据兼容性先于切换代码
 
-此时按第 1 步确认的数据兼容结论决定是否恢复升级前的数据。下面保留原应用和控制器目录，并用完整候选目录替换它们，这样 v2 新增的源码和编译产物会一起移出运行路径。
+在隔离副本中验证旧程序能否读取准备保留的新数据，尤其是工单 schema、项目登记、共享群话题归属、会话存储与全机 Worker 池。验证时禁用真实消息发送和自动接单，避免测试实例消费生产事件。
 
-```bash
-D="$TMP/deployment"
-CTRL=/usr/local/lib/superagent-projects
-CTRL_NEXT=$(mktemp -d /usr/local/lib/.superagent-projects-XXXXXXXX)
-chmod 0755 "$CTRL_NEXT"
-for f in project_service.py switch_repository.py repository_state.py; do
-    install -o root -g root -m 0644 "$D/$f" "$CTRL_NEXT/$f"
-done
-test ! -e "$LIVE.before-$STAMP"
-test ! -e "$CTRL.before-$STAMP"
-mv -T "$LIVE" "$LIVE.before-$STAMP"
-mv -T "$NEXT" "$LIVE"
-mv -T "$CTRL" "$CTRL.before-$STAMP"
-mv -T "$CTRL_NEXT" "$CTRL"
-for unit in superagent.service superagent-projects.service superagent-projects.socket; do
-    install -o root -g root -m 0644 "$D/$unit" "/etc/systemd/system/$unit"
-done
-install -d -o root -g root -m 0755 /etc/systemd/system/superagent.service.d
-install -o root -g root -m 0644 "$D/superagent-managed-projects.conf" \
-    /etc/systemd/system/superagent.service.d/managed-projects.conf
-for f in gh-agent lark-bot; do
-    install -o superagent -g superagent -m 0700 "$D/$f" "/home/superagent/.local/bin/$f"
-done
-systemctl daemon-reload
-systemctl enable --now superagent-projects.socket superagent.service
-```
+代码能够检出不等于数据能够回退。若旧版拒绝当前 schema，先制定迁移或数据对账方案；需要恢复升级前快照时，应明确哪些新工单、回复、会话或配置只保留在回退前快照中。不要直接覆盖它们后再寻找丢失记录。
 
-### 4. 核验工单后恢复接单
+## 维护窗口中的操作顺序
 
-```bash
-systemctl is-active superagent.service superagent-projects.socket
-curl --retry 10 --retry-connrefused --retry-delay 2 -fsS \
-    -H 'x-orchestrator-request: 1' http://127.0.0.1:3082/orchestrator/api/state |
-    jq '{paused, load, setup: .setup.problem}'
-curl -fsS -H 'x-orchestrator-request: 1' http://127.0.0.1:3082/orchestrator/api/projects |
-    jq '{current, projects: (.projects | length)}'
-```
+1. 冻结新接单，处理已有运行、排队、评估、派发和回复中的工作。明确是让在途工作完成还是由维护者停止；仅切换面板视图不会停止 Worker。
+2. 保存当前接单状态与最新数据。协调停止项目控制器、socket、主实例及所有附加实例，核实没有遗留进程继续写同一数据库。项目列表来自实际登记和服务状态，不能只停止主服务。
+3. 在独立 release 目录准备旧程序及匹配的构建和依赖，核对与记录的提交一致。保留当前 release，不直接在有生产改动的源码目录执行 checkout 或覆盖文件。
+4. 恢复匹配的控制器、插件目标、unit / drop-in 及必要配置；是否恢复业务数据由前述兼容性结论决定。修改 systemd 配置后再加载新的 unit 定义。
+5. 先以暂停接单状态启动，检查每个实例报告的仓库身份、GitHub / 飞书身份、池策略和健康状态。核对代表性旧工单、原话题归属和会话均可读取，确认只有一个生产入口消费共享群。
+6. 恢复此前的接单状态，再做最小只读真实验收。记录实际加载的提交、验证结果与保留的快照。如果校验失败，保留暂停状态并查看日志，不自动重放全部历史消息。
 
-核对面板中的活跃仓库、飞书群、并行数，分别打开原项目的代表性工单和会话。项目页首次查询会激活 socket 对应的控制器。确认数据与升级前的记录吻合后，在面板恢复接单；若有异常，保留暂停状态，并用 `journalctl -u superagent -u superagent-projects -n 100` 检查。
+完整的跨机器恢复还依赖服务用户、目录布局、CLI 登录状态与外部应用权限，应独立演练；单纯恢复源码无法恢复这些条件。
+
+## 全机容量策略的特殊情况
+
+从可配置容量版本退回旧的固定两席程序时，先协调停止所有实例并排空 Worker 池，再恢复升级前的**空池**快照及匹配的控制器和程序。不能让新旧调度器同时连接同一个池。
+
+容量回退不要求把项目工单、路由和会话一并回退到旧快照。优先保留最新业务数据；只有确认旧程序不能读取它们时，才另行安排业务数据恢复与对账。
+
+内存门槛不是进程硬限制。即使门槛阻止了新 Worker，已有后台作业仍可能运行。回退时应核对实际进程及其后台作业，不能仅凭面板名额数判断全部已停止。
+
+## 历史单仓版本
+
+早期一仓一群实现使用过不同的工作目录、身份映射和会话布局。它不是当前候选的一键回退目标。需要退回历史提交时，应使用该版本真实保存的构建与配置，并在副本完成兼容验证，保留当前所有附加项目的新数据。

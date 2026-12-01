@@ -85,6 +85,7 @@ def install_instance(instance, state, port):
 
 
 def prepare(project, port, primary):
+    switch.identity()
     slug = project["repository"]
     repo_id = numeric_id(project["repositoryId"])
     state, clone, workspace = switch.locations(slug, int(repo_id))
@@ -94,14 +95,15 @@ def prepare(project, port, primary):
         verified, github_id = switch.inspect_repository(slug)
         if verified != slug or str(github_id) != repo_id:
             raise ValueError("GitHub 仓库身份与登记不符。")
+        template = switch.original_state()
         switch.clone_repo(clone, slug)
         pair = (project["chatId"], project["chatName"], switch.LARK)
-        prepare_state(switch.ORIGINAL, state, slug, clone, workspace, pair=pair)
+        prepare_state(template, state, slug, clone, workspace, pair=pair)
     switch.check_clone(clone, slug)
     validate_target(state, slug, clone, workspace)
     check_group_history(state, project["chatId"], slug)
     if never_bound(project_settings(state)):
-        adopt_unused_source(state, switch.ORIGINAL, (project["chatId"], project["chatName"], switch.LARK))
+        adopt_unused_source(state, switch.original_state(), (project["chatId"], project["chatName"], switch.LARK))
     settings = project_settings(state)
     # After a shared-only project gains a dedicated group, its original settings
     # still have no group. The managed runtime obtains the active group from the registry.

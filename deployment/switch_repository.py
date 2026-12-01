@@ -9,8 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import lru_cache
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from deployment_identity import load_identity, valid_repository
 
 from repository_state import (
     adopt_unused_source, assert_idle, check_pair, never_bound, prepare_state, project_settings,
@@ -21,19 +24,28 @@ HOME = Path("/home/superagent")
 PROFILE = HOME / ".dsh/profiles/superagent/cordis.patch.yml"
 STATES = HOME / ".dsh/state"
 ORIGINAL = STATES / "superagent"
-PLAYGROUND = "913540120/superagent-playground"
-BOT = "lzs-superagent-bot"
 GH = str(HOME / ".local/bin/gh-agent")
 LARK = str(HOME / ".local/bin/lark-bot")
-FEISHU_BOT = "ou_f1b6a5989ca7cfe01d085942e3bc16cd"
 VERSION = "8c32a9dc5d72c033816c6a8110b37f40cf94fba4"
 UNIT = "superagent.service"
 
 
 def valid_slug(slug):
-    return (isinstance(slug, str) and len(slug) <= 140
-            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}", slug)
-            and slug.split("/")[1] not in (".", ".."))
+    return valid_repository(slug)
+
+
+@lru_cache(maxsize=1)
+def identity():
+    return load_identity()
+
+
+def original_state():
+    original = identity().original_project
+    if original is None:
+        raise ValueError("Configure originalProject explicitly before adopting the legacy original state or its settings.")
+    if repo_of(ORIGINAL).lower() != original.repository.lower():
+        raise ValueError("The original state does not belong to the configured originalProject repository.")
+    return ORIGINAL
 
 
 def command(argv, label, timeout=40):
@@ -48,8 +60,9 @@ def command(argv, label, timeout=40):
 def inspect_repository(requested):
     if not valid_slug(requested):
         raise ValueError("Use a GitHub repository in owner/repo format.")
-    if command([GH, "api", "user", "--jq", ".login"], "Bot login check") != BOT:
-        raise ValueError(f"Expected GitHub account {BOT}.")
+    bot = identity().github_agent
+    if command([GH, "api", "user", "--jq", ".login"], "Bot login check").lower() != bot.lower():
+        raise ValueError(f"Expected GitHub account {bot}.")
     info = json.loads(command([GH, "api", f"repos/{requested}"], "Bot repository access check"))
     slug = info["full_name"]
     if not valid_slug(slug) or slug.lower() != requested.lower():
@@ -72,8 +85,9 @@ def git_args(*args):
 
 
 def locations(slug, repo_id):
-    if slug.lower() == PLAYGROUND:
-        return ORIGINAL, HOME / "src/superagent-playground", HOME / "workspaces"
+    original = identity().original_project
+    if original is not None and slug.lower() == original.repository.lower():
+        return original_state(), original.clone_directory, HOME / "workspaces"
     folder = f"github-{repo_id}"
     return STATES / folder, HOME / "src" / folder, HOME / "workspaces" / folder
 
@@ -109,11 +123,13 @@ def state_api(port=3082, timeout=5):
 
 
 def matches(view, project):
+    bot = identity().github_agent
     state, repo = project
     setup = view["setup"]
     accounts = setup.get("accounts") or {}
     return (setup["machine"]["stateDir"] == str(state) and setup["problem"] is None
-            and (accounts.get("repository") or "").lower() == repo.lower() and accounts.get("agent") == BOT
+            and (accounts.get("repository") or "").lower() == repo.lower()
+            and (accounts.get("agent") or "").lower() == bot.lower()
             and view["health"]["runtime"]["state"] == "ready")
 
 
@@ -142,7 +158,7 @@ class Service:
 
     def select(self, old, new):
         if self.target and never_bound(project_settings(new[0])):
-            self.adopted_revision = adopt_unused_source(new[0], ORIGINAL, (
+            self.adopted_revision = adopt_unused_source(new[0], original_state(), (
                 self.target["chatId"], self.target["chatName"], LARK))
         if old != new:
             self.selected_profile = replace_state(PROFILE, self.original_profile, new[0])
@@ -164,7 +180,7 @@ class Service:
                     if not self.require_group or project[1] != self.target["repository"]:
                         return
                     accounts = view["setup"]["accounts"]
-                    if ((accounts.get("feishu") or {}).get("botId") == FEISHU_BOT
+                    if ((accounts.get("feishu") or {}).get("botId") == identity().require_feishu()
                             and view["health"].get("feishu", {}).get("state") == "ready"):
                         check_pair(project_settings(project[0]), self.target["chatId"], LARK)
                         return
@@ -196,6 +212,7 @@ def switch_service(ops, old, new):
 
 
 def run(requested, check_only, control, *, binding=None):
+    original_state()
     rev = command(["/usr/bin/git", "-C", str(HOME / "dsh-superagent-prototype"), "rev-parse", "HEAD"], "Deployment version check")
     if rev != VERSION:
         raise ValueError("Review this switch helper for the installed SuperAgent version first.")
@@ -203,8 +220,6 @@ def run(requested, check_only, control, *, binding=None):
     if active != ORIGINAL and (active.parent != STATES or not re.fullmatch(r"github-[1-9][0-9]*", active.name)):
         raise ValueError("The profile points outside this deployment's managed repository states.")
     old = (active, repo_of(active))
-    if repo_of(ORIGINAL).lower() != PLAYGROUND:
-        raise ValueError("The original state no longer belongs to the playground.")
     view = state_api()
     if not matches(view, old):
         raise ValueError("The running service and profile disagree or setup is incomplete.")
@@ -241,7 +256,7 @@ def run(requested, check_only, control, *, binding=None):
     clone_repo(clone, slug)
     if not dest.exists():
         pair = (binding["chatId"], binding["chatName"], LARK) if binding else None
-        prepare_state(ORIGINAL, dest, slug, clone, workspace, pair=pair)
+        prepare_state(original_state(), dest, slug, clone, workspace, pair=pair)
     validate_target(dest, slug, clone, workspace)
     assert_idle(active)
     print("Activating target and checking the panel...", flush=True)

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "githubAgent": "example-agent-bot",
+  "feishuBotId": "ou_EXAMPLE",
+  "originalProject": {
+    "repository": "example-org/initial-project",
+    "cloneDirectory": "/home/superagent/src/initial-project"
+  }
+}
