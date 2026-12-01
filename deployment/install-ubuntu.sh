@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 umask 022
 export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=l
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -33,8 +34,8 @@ NODE_SHA=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
 GH_VERSION=2.88.1
 GH_SHA=36352a993b97e9758793cdb87f9ba674bd6d88c914488e122be78a1962203803
 run_service() {
-  runuser -u superagent -- env HOME="$SERVICE_HOME" DSH_HOME="$SERVICE_HOME/.dsh" \
-    PATH="$SERVICE_HOME/.local/bin:$TOOLCHAIN/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+  (cd "$SERVICE_HOME" && runuser -u superagent -- env HOME="$SERVICE_HOME" DSH_HOME="$SERVICE_HOME/.dsh" \
+    PATH="$SERVICE_HOME/.local/bin:$TOOLCHAIN/bin:/usr/local/bin:/usr/bin:/bin" "$@")
 }
 
 if [[ $mode != install ]]; then
@@ -52,22 +53,49 @@ if [[ $mode != install ]]; then
   fi
   # Never switch an established multi-project deployment into first-run setup.
   # This is deliberately stricter than the normal coordinated upgrade process.
-  /usr/bin/python3 - "$CONTROL" <<'PY'
-import json, pathlib, sqlite3, sys, urllib.request
+  /usr/bin/python3 - "$CONTROL" "$mode" <<'PY'
+import json, pathlib, re, sqlite3, sys, urllib.request
 sys.path.insert(0, sys.argv[1])
 import switch_repository as switch
-from repository_state import project_settings, snapshot_config, assert_idle
-switch.identity()
+from repository_state import project_settings, snapshot_config, assert_idle, validate_target
+identity = switch.identity()
 state = snapshot_config(switch.PROFILE)[1]
 settings = project_settings(state)
 if not settings.get('paused'):
     raise SystemExit('Pause processing in the panel before changing installation mode.')
 request = urllib.request.Request('http://127.0.0.1:3082/orchestrator/api/state', headers={'x-orchestrator-request': '1'})
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), switch.LocalResponse())
 with opener.open(request, timeout=10) as response:
     view = json.load(response)
 if not view.get('paused'):
     raise SystemExit('The live runtime is not paused.')
+if sys.argv[2] == '--activate-managed':
+    # Validate account and execution bindings before the managed API locks them.
+    # Model setup is intentionally separate: a paused installation can be
+    # activated before choosing or authenticating its model provider.
+    setup = view.get('setup') or {}
+    accounts = setup.get('accounts') or {}
+    github = settings.get('sources', {}).get('github', {})
+    repository = github.get('config', {}).get('repository', '')
+    if setup.get('machine', {}).get('stateDir') != str(state):
+        raise SystemExit('The running state directory differs from the profile. Restart the prepared primary first.')
+    if state.parent != switch.STATES or not re.fullmatch(r'github-[1-9][0-9]{0,18}', state.name):
+        raise SystemExit('Prepare the numeric-ID primary project before managed activation.')
+    if settings.get('paused') is not True or view.get('paused') is not True:
+        raise SystemExit('Both the saved project and live runtime must be explicitly paused.')
+    if (github.get('enabled') is not True or not switch.valid_slug(repository)
+            or github.get('config', {}).get('cli') != switch.GH):
+        raise SystemExit('Complete the primary GitHub source with the isolated gh-agent CLI before activation.')
+    if (setup.get('problem') is not None
+            or str(accounts.get('agent', '')).casefold() != identity.github_agent.casefold()
+            or str(accounts.get('repository', '')).casefold() != repository.casefold()):
+        raise SystemExit('The live GitHub account/repository is not verified against the administrator identity and saved project.')
+    validate_target(state, repository, switch.HOME / 'src' / state.name, switch.HOME / 'workspaces' / state.name)
+    feishu = settings.get('sources', {}).get('feishu', {})
+    if feishu.get('enabled'):
+        if (feishu.get('config', {}).get('cli') != switch.LARK or setup.get('feishuProblem') is not None
+                or (accounts.get('feishu') or {}).get('botId') != identity.require_feishu()):
+            raise SystemExit('The enabled Feishu source is not verified against the configured bot identity and CLI.')
 assert_idle(state)
 # Installed runtimes may contain independent work even when not currently online.
 instances = pathlib.Path('/home/superagent/.dsh/project-manager/instances')
@@ -165,7 +193,11 @@ fi
 if [[ ! -f $MARKER/cli ]]; then
   say 'Installing the pinned DSH, pnpm and Feishu CLIs.'
   npm install --global --prefix "$TOOLCHAIN" --no-audit --no-fund \
+    --strict-allow-scripts \
+    --allow-scripts='@larksuite/cli@1.0.90,@deepseek-ai/dsh-subprocess-local@0.2.1-rc.3,koffi@3.1.1,node-pty@1.2.0-beta.15,protobufjs@7.6.6' \
     @deepseek-ai/dsh@0.2.1-rc.3 pnpm@11.7.0 @larksuite/cli@1.0.90
+  install -m 0644 "$SOURCE/deployment/verify_toolchain.py" "$CONTROL/verify_toolchain.py"
+  run_service /usr/bin/python3 "$CONTROL/verify_toolchain.py" --json
   touch "$MARKER/cli"
 fi
 for name in dsh pnpm lark-cli; do
@@ -183,6 +215,7 @@ fi
 if [[ ! -f $MARKER/build ]]; then
   say 'Installing locked project dependencies and building the plugin.'
   run_service bash -c 'cd /home/superagent/dsh-superagent-prototype && pnpm install --frozen-lockfile && NODE_OPTIONS=--max-old-space-size=1536 pnpm build'
+  [[ -s $APP/lib/index.js && -s $APP/lib/client.js ]] || fail 'Build returned without the expected plugin artifacts; inspect its output before resuming.'
   touch "$MARKER/build"
 fi
 
@@ -198,6 +231,12 @@ if [[ ! -f $MARKER/profile ]]; then
 fi
 if [[ ! -f $MARKER/plugin ]]; then
   run_service dsh plugin --profile superagent add "link:$APP"
+  /usr/bin/python3 - "$PROFILE/package.json" "$APP" <<'PY'
+import json, pathlib, sys
+package = json.loads(pathlib.Path(sys.argv[1]).read_text())
+if package.get('dependencies', {}).get('dsh-superagent') != 'link:' + sys.argv[2]:
+    raise SystemExit('DSH plugin installation did not register the expected local bundle.')
+PY
   touch "$MARKER/plugin"
 fi
 if [[ ! -f $MARKER/profile-patch ]]; then

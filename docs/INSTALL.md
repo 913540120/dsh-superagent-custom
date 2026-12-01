@@ -12,7 +12,7 @@
 
 | 项目 | 用途 |
 | --- | --- |
-| 服务器地址与 SSH 登录方式 | 安装和建立本地隧道 |
+| 服务器地址、SSH 用户与实际端口 | 安装和建立本地隧道；端口不一定是 22 |
 | Agent 专用 GitHub 用户名 | 机器人读写仓库，和你本人账号分开 |
 | 首个测试仓库 `owner/repo` | 已提交至少一份 README，Agent 已接受协作者邀请并具有写权限 |
 | 允许派活的 GitHub 用户名 | 通常先只允许你本人 |
@@ -21,7 +21,17 @@
 
 公开仓库可以匿名读取，但 Agent 推送分支、评论和创建 PR 仍需要对应权限。先用专门的测试仓库完成验收。
 
+若还没有测试仓库，用你本人账号在 GitHub 新建一个 **Private** 仓库并勾选添加 README；进入仓库 **Settings → Collaborators → Add people**，搜索 Agent 专用用户名并发送邀请。再用 Agent 账号接受邀请，回到本人账号确认列表中已是协作者，不再显示 Pending Invite。组织仓库需明确授予 Write 或更高的必要权限。后面的命令均使用这个仓库，不要用生产仓库代替安装验收。
+
 本轮固定的依赖基线为 Node.js `24.22.3`、pnpm `11.7.0`、DSH CLI `0.2.1-rc.3` 和 Lark CLI `1.0.90`，Python 使用 Ubuntu 24.04 的 3.12 系列。DSH 开发 SDK 的 `0.2.1-alpha.2` 与运行 CLI 版本不是同一层。不要把安装命令改成 `@latest` 后继续沿用这里的验收结论。
+
+先用实际端口确认 SSH 能登录。以下 `SSH_PORT` 要替换为服务器已有端口，例如 `22` 或 `2222`，不是要求修改服务端端口：
+
+```sh
+ssh -p SSH_PORT SSH_USER@SERVER_IP
+```
+
+保留现有的 SSHD 配置、密钥、云防火墙和已有应用；安装 SuperAgent 不需要重配 SSH。若服务器配置文件中的端口与当前进程监听不同，之后已有服务重启可能让原连接端口失效。安装前保留云控制台登录方式，并确认配置中的端口可访问；不要为排查这种端口差异重装服务器。
 
 ## 2. 安装基础服务
 
@@ -38,11 +48,11 @@
 | `/usr/local/lib/superagent-projects` | 项目控制器、初始化和诊断工具 |
 | `/opt/superagent/toolchain` | 独立的 Node.js、pnpm、DSH、Lark CLI 和 GitHub CLI 工具链 |
 
-在服务器上取得**包含安装器的已验收提交**，不要检出仍缺少它的 `v0.1.0-alpha.1`。以下先使用当前开发分支；正式发布后应改为记录中的确切标签或提交：
+在服务器上取得**包含安装器的源码检出**，不要检出仍缺少它的 `v0.1.0-alpha.1`。以下命令用于当前工作分支的安装验收，不代表该分支已经完成实测；正式发布后应改为验收记录中的确切标签或提交：
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y ca-certificates git
+sudo env NEEDRESTART_MODE=l apt-get install -y ca-certificates git
 git clone https://github.com/913540120/dsh-superagent-custom.git superagent-install
 cd superagent-install
 git checkout feat/fresh-server-install
@@ -52,7 +62,21 @@ sudo bash deployment/install-ubuntu.sh
 
 安装器要求源码是干净的 Git 检出、Ubuntu 24.04 x86_64、systemd 正常运行且至少 5 GiB 磁盘可用。它为 SuperAgent 安装独立的 Node.js 24 工具链，`/usr/local/bin/dsh`、`pnpm`、`lark-cli` 通过 wrapper 使用它，不替换系统 `/usr/bin/node` 或 `/usr/bin/npm`。如果这些 wrapper 路径已存在，或发现已有 SuperAgent profile、源码、工具链和身份配置，它会拒绝覆盖，需先核对冲突。
 
-相同提交的中断安装可以重跑；已完成的相同提交会直接退出，不重启服务或重置配置。它不是修复任意丢失文件或自动升级到新提交的工具。保留这份由管理员控制的 `superagent-install` 检出目录，下面的模式切换都从这里运行；不要用服务用户可以修改的源码副本执行 root 安装操作。不要用上游 `SETUP.md` 的 tmux 启动流程代替这里的 systemd 服务，也不要在已有生产 profile 上执行 `--from-default-profile`。
+安装器设置 `NEEDRESTART_MODE=l`，让 `needrestart` 只列出需要重启的既有服务，不主动批量重启 SSH、Docker、代理等旧服务，也不修改 SSHD 配置。这不是对所有系统包维护脚本或管理员后续升级的保证；系统维护仍应使用服务器原有端口和运维方式。
+
+相同提交可以从安装器已经记录完成的阶段继续；这不保证在任何时刻中断后都能自动恢复。例如 profile 已生成但完成标记尚未写入时，重跑会安全拒绝覆盖。若提示半成品或路径冲突，先核对现场和日志，不要删除配置绕过检查。已完成的相同提交会直接退出，不重启服务或重置配置。它不是修复任意丢失文件或自动升级到新提交的工具。保留这份由管理员控制的 `superagent-install` 检出目录，下面的模式切换都从这里运行；不要用服务用户可以修改的源码副本执行 root 安装操作。不要用上游 `SETUP.md` 的 tmux 启动流程代替这里的 systemd 服务，也不要在已有生产 profile 上执行 `--from-default-profile`。
+
+如果 SSH 连接不稳定，可以在开始安装时，用下面的后台方式**替代**前面的 `sudo bash deployment/install-ubuntu.sh`。把两处绝对路径替换为管理员控制的同一份源码目录；不要同时运行两份安装器：
+
+```sh
+sudo systemd-run --unit=superagent-install \
+  --property=WorkingDirectory=/ABS/PATH/superagent-install \
+  /bin/bash /ABS/PATH/superagent-install/deployment/install-ubuntu.sh
+sudo systemctl status superagent-install.service --no-pager
+sudo journalctl -u superagent-install.service -f
+```
+
+安装由 systemd 承载，断开 SSH 不会同时关闭安装进程及其输出管道。后台启动命令成功返回只代表已提交启动，仍需查看安装日志和服务退出状态，之后运行诊断。若同名 unit 已存在，先检查它是否仍在运行。日志只用于本机核对，对外分享前删除认证链接、token 和其他私人内容。
 
 基础安装先启动不启用多项目控制器接管的主服务，方便通过正式设置接口初始化第一仓。随后才激活 managed 模式。完成基础安装并不代表已经接单；此时还缺 GitHub、模型和项目设置。
 
@@ -66,17 +90,21 @@ sudo bash deployment/install-ubuntu.sh
 
 ## 3. 打开面板并配置模型
 
-在你自己的电脑上打开一个终端，替换登录用户和服务器地址后执行：
+在你自己的电脑上打开一个终端，替换实际 SSH 端口、登录用户和服务器地址后执行：
 
 ```sh
-ssh -N -L 3082:127.0.0.1:3082 SSH_USER@SERVER_IP
+ssh -p SSH_PORT -N -L 3082:127.0.0.1:3082 SSH_USER@SERVER_IP
 ```
 
 保持该终端运行，在浏览器打开 `http://127.0.0.1:3082`。如果本机 3082 已被旧服务器隧道使用，把命令左侧端口改为 13082，并打开 `http://127.0.0.1:13082`。服务仍只监听服务器回环地址；云防火墙不需要放行 3082 或附加项目端口。
 
+例如服务器已使用 SSH 端口 `2222`，而本机需要避开旧面板端口时，命令为 `ssh -p 2222 -N -L 13082:127.0.0.1:3082 SSH_USER@SERVER_IP`。这里 `2222` 是 SSH 端口，`13082` 是本机浏览器端口，`3082` 是服务器面板端口，三者用途不同。
+
 DSH 如果要求首次浏览器授权，使用这个新部署提供的授权入口完成；不要分享包含认证 token 的完整 URL。普通面板可打开不代表原生 Worker 页面已完成所有浏览器认证。
 
-进入模型设置，登记模型提供商。自定义 API 需要填写 Provider ID、显示名称、API 地址、协议、API Key 和准确的模型 ID；以模型服务官方文档为准。保存后把它设为 DSH 默认模型，或在 SuperAgent 的评估 / 执行设置中显式选定同一服务商和模型。
+进入 **DSH 全局模型设置**，登记模型提供商。自定义 API 需要填写 Provider ID、显示名称、API 地址、协议、API Key 和准确的模型 ID；以模型服务官方文档为准。保存后把它设为 DSH 默认模型。
+
+这一步先不要保存 SuperAgent 的来源、评估、执行或其他项目设置。第 5 节的 `prepare` 只允许接管没有项目设置与工单历史的初始状态；提前保存这些设置会触发拒绝覆盖保护。各项目的模型覆盖值应在首仓初始化后再设置。
 
 在临时工作区发一条简短消息，检查模型能正常回复。API Key 只在面板或服务用户的隐藏输入中填写，不粘贴到 Issue、群消息、安装日志或本仓库中。
 
@@ -91,7 +119,7 @@ sudo -u superagent -H /home/superagent/.local/bin/gh-agent api user --jq .login
 
 第二条只输出用户名。核对它与准备的 Agent 账号一致。不要用打印 token 的命令检查登录，也不要把个人 GitHub 配置复制到服务用户目录。
 
-用管理员权限创建 `/etc/superagent/deployment-identity.json`。这里保存预期身份标识，不保存密码或 token：
+用管理员权限编辑 `/etc/superagent/deployment-identity.json`，例如执行 `sudoedit /etc/superagent/deployment-identity.json`。这里保存预期身份标识，不保存密码或 token：
 
 ```json
 {
@@ -100,13 +128,20 @@ sudo -u superagent -H /home/superagent/.local/bin/gh-agent api user --jq .login
 }
 ```
 
-文件须由 root 拥有、组与其他用户不可写，且不是符号链接；可使用 `root:root`、权限 `0644`。父目录由管理员控制。`githubAgent` 必须与上一步实际登录一致。新装只需上述两项；初始化工具使用数字仓库 ID 的独立主状态和已核验的登记映射作为以后项目的模板。`originalProject` 用于已有部署迁移，不要为了新装而复制生产环境的旧仓映射。
+保存后设置所属用户与权限：
+
+```sh
+sudo chown root:root /etc/superagent/deployment-identity.json
+sudo chmod 0644 /etc/superagent/deployment-identity.json
+```
+
+文件须由 root 拥有、组与其他用户不可写，且不是符号链接，父目录由管理员控制。`githubAgent` 必须与上一步实际登录一致。新装只需上述两项；初始化工具使用数字仓库 ID 的独立主状态和已核验的登记映射作为以后项目的模板。`originalProject` 用于已有部署迁移，不要为了新装而复制生产环境的旧仓映射。
 
 以后启用飞书时再补入机器人真实 `open_id` 对应的 `feishuBotId`。修改身份文件后重启项目控制器，使其读取新配置。
 
 ## 5. 初始化首仓，然后启用多项目管理
 
-以下 `OWNER/REPO` 和 `YOUR-GITHUB-LOGIN` 均需替换；后者是允许发任务的你本人账号，不是机器人账号。初始阶段保持暂停，只验证设置。
+以下 `OWNER/REPO` 和 `YOUR-GITHUB-LOGIN` 均需替换；后者是允许发任务的你本人账号，不是机器人账号。按下面顺序初始化，`configure` 会在保存来源配置前暂停处理，全部就绪后再明确恢复接单。
 
 先停止尚未接单的主服务，再准备首仓：
 
@@ -128,6 +163,8 @@ sudo -u superagent -H python3 /usr/local/lib/superagent-projects/bootstrap_proje
 `--read-only-rule` 显式加入一条允许 README 等只读核验的评估规则，否则上游默认规则不一定接受这类任务。它是任务接纳与执行提示，不是阻止文件写入的操作系统沙箱；后续开发任务应在面板中按需要调整接单规则。
 
 需要多个人派活时可重复提供 `--github-user`。初始化关闭新 Issue、PR、评论和 CI 的主动观察，并保留暂停状态，不会因为账号登录成功就评估派工。**暂停处理不等于关闭来源接收**：GitHub 来源仍可能拉取并保存旧通知，显式 `@` 也可能被接收。因此应使用干净测试仓，在恢复接单前核对工单与消息记录。
+
+现在可以在 SuperAgent 的评估 / 执行设置中检查模型：沿用 DSH 默认值，或显式选择已配置的服务商和模型。保持暂停；此时「项目」页还没有首仓登记也正常，下一步才建立登记。
 
 确认设置已完成后，运行安装器的 `--activate-managed` 步骤，再登记首仓：
 
@@ -158,6 +195,17 @@ sudo python3 /usr/local/lib/superagent-projects/doctor.py --json
 ```
 
 诊断只检查本地文件、状态、CLI 版本和服务，不触发登录或向 GitHub / 飞书发送测试消息。退出码 `0` 表示它覆盖的本地配置和运行状态通过；`2` 表示基础安装通过但尚缺账号或仓库设置；`1` 表示环境或一致性异常。即使退出 `0`，也还需要真实模型请求及平台任务验收，不能据此判断密钥一定可用或飞书一定能收发消息。
+
+JSON 输出的 `stage` 用于区分进度：
+
+| `stage` | 退出码 | 含义 |
+| --- | --- | --- |
+| `installation-incomplete` | `1` | 基础组件尚未安装完整 |
+| `inconsistent` | `1` | 已有配置、运行服务或状态之间存在不一致 |
+| `configuration-pending` | `2` | 基础安装可用，仍待身份、模型或首仓配置 |
+| `locally-ready` | `0` | 本地检查通过，可继续真实模型及任务验收 |
+
+初装后出现 `configuration-pending` 是预期的未配置状态。根据 `checks` 的具体项目继续配置；不要用手工清空数据库把它改成「通过」。
 
 确认仓库、Agent 账号、模型、允许派活名单和准备目录匹配，再恢复首仓接单。用授权的人类账号在测试仓库新建一条 Issue，或在现有 Issue 新增评论：
 
@@ -239,6 +287,7 @@ sudo journalctl -u superagent-projects.service -n 80 --no-pager
 
 | 现象 | 优先检查 |
 | --- | --- |
+| SSH 在系统维护后连不上 | 确认服务器既有 SSH 端口、云防火墙和实际监听；可从云控制台核对，不要假定一定是 22 |
 | 浏览器打不开 | SSH 隧道是否还在、本机端口是否冲突、主服务是否监听回环地址 |
 | 面板能开但不能接单 | 模型配置、来源检查、派活名单、暂停状态 |
 | 任务一直排队 | 全机名额、60% 内存门槛、其他服务占用，以及项目自身上限 |

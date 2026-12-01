@@ -4,7 +4,7 @@
 
 本项目是 [DeepSeek 开源 SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype)的社区扩展，运行于 [DeepSeek Harness](https://www.deepseek.com/en/harness/)。上游提供了工单、Router、Worker、GitHub / 飞书来源等基础实现；本分支的多项目运行、共享群选仓、全机并发管理与项目工作区体验由社区维护。**这不是 DeepSeek 官方产品，也不代表技术报告中的全部设计已经实现。**
 
-> **版本：`0.1.0-alpha.1` 社区开发者预览版。** 功能基线来自 `431034f`，其文件内容与此前部署并验收的 `b26d86e` 一致；首发整理的改动、验证与限制见 [CHANGELOG](CHANGELOG.md)。完整的空服务器安装流程暂未提供，不能把源码可构建理解为已经支持一键部署。公开源码和发布版本不会自动升级现有服务器。
+> **已发布版本：`0.1.0-alpha.1` 社区开发者预览版。** 功能基线来自 `431034f`，其文件内容与此前部署并验收的 `b26d86e` 一致；首发整理的改动、验证与限制见 [CHANGELOG](CHANGELOG.md)。当前 `feat/fresh-server-install` 工作分支新增了 [Ubuntu 安装教程](docs/INSTALL.md)与安装器，仍在独立环境验收，尚未包含在上述发布标签中。不能把源码可构建理解为已经完成一键安装验收。公开源码和发布版本不会自动升级现有服务器。
 
 ## 已实现的功能
 
@@ -35,6 +35,7 @@
 
 | 文档 | 适用范围 |
 | --- | --- |
+| [Ubuntu 新服务器安装与首次接单](docs/INSTALL.md) | 当前工作分支的安装候选流程：新建服务用户、独立工具链、首仓初始化、诊断及平台验收；完成情况见文末记录 |
 | [多项目使用与运维](deployment/PARALLEL_PROJECTS.md) | 已具备多项目部署的环境：登记项目、共享群配置、工作区与容量策略 |
 | [回退与数据恢复](deployment/ROLLBACK.md) | 如何制定与具体部署匹配的回退方案；不是可直接照抄的恢复脚本 |
 | [SETUP](SETUP.md)、[006 Deployment](docs/006-deployment.md) | 保留的上游单实例参考；不能据此完成本分支的多项目安装 |
