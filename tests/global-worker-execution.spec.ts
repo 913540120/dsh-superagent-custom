@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
@@ -9,18 +10,76 @@ import { KV } from '../src/kv.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 
-let root: string, other: GlobalWorkerPool, h: Host
+let root: string, other: GlobalWorkerPool, h: Host, memory: number | undefined
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'dsh-executor-pool-'))
   const path = join(root, 'pool.sqlite')
+  memory = 30
   const owner = { pid: 1, birth: '1', boot: 'test', invocation: '', groupPath: '', groupInode: '' }
-  other = new GlobalWorkerPool(path, 'other', owner, () => true)
-  vi.spyOn(GlobalWorkerPool, 'open').mockImplementation(project => new GlobalWorkerPool(path, project, owner, () => true))
+  other = new GlobalWorkerPool(path, 'other', owner, () => true, () => memory)
+  vi.spyOn(GlobalWorkerPool, 'open').mockImplementation(project => new GlobalWorkerPool(path, project, owner, () => true, () => memory))
   h = await startRuntime()
 })
 afterEach(async () => {
   try { await h.stop() } finally { other.close(); rmSync(root, { recursive: true, force: true }) }
 })
+
+function enableMemoryAdmission() {
+  const db = new DatabaseSync(join(root, 'pool.sqlite'))
+  try { db.exec('UPDATE worker_capacity SET limitValue=4,memoryLimitPercent=60') } finally { db.close() }
+}
+
+it('defers preparation and Worker creation at 60%, then resumes the original assignment without disturbing a running task', async () => {
+  enableMemoryAdmission()
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 2, prepare: 'make worktree' } })
+  const first = await h.acceptedTicket(feishu('memory-holder', '@bot first'))
+  const originalAgent = h.agents.get(first.sessionId)
+  expect(originalAgent?.status).toBe('running')
+  const preparations = () => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length
+  expect(preparations()).toBe(1)
+
+  memory = 60
+  const queued = await h.acceptedTicket(feishu('memory-waiting', '@bot second'))
+  const assignment = queued.ticket.assignments[0]!
+  expect(assignment.state).toBe('pending')
+  expect(h.agents.has(queued.sessionId)).toBe(false)
+  expect(preparations()).toBe(1)
+  expect(h.agents.get(first.sessionId)).toBe(originalAgent)
+  expect(originalAgent?.status).toBe('running')
+
+  memory = 59.99
+  await waitUntil(() => h.agents.get(queued.sessionId)?.status === 'running', 12_000)
+  expect(h.runtime.store.tickets.get(queued.ticket.id)?.assignments).toMatchObject([{ id: assignment.id, state: 'running' }])
+  expect(h.runtime.store.tickets.get(queued.ticket.id)?.assignments).toHaveLength(1)
+  expect(preparations()).toBe(2)
+  expect(h.runtime.executor.activeCount()).toBe(2)
+  expect(h.agents.get(first.sessionId)).toBe(originalAgent)
+}, 15_000)
+
+it('also gates a direct native Session step until a reliable below-threshold memory sample returns', async () => {
+  enableMemoryAdmission()
+  const task = await h.acceptedTicket(feishu('native-memory', '@bot inspect README'))
+  const agent = h.agents.get(task.sessionId)!
+  agent.status = 'idle'
+  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  await waitUntil(() => h.runtime.executor.activeCount() === 0)
+  memory = undefined
+  const signal = new AbortController()
+  const next = vi.fn(async () => ({ kind: 'reject' as const }))
+  agent.status = 'running'
+  const step = agentEvents(h.ctx, agent as unknown as Agent).waterfall('agent/pre-step',
+    { turn: 2, step: 1, messages: [], signal: signal.signal }, next)
+  try {
+    await h.runtime.idle()
+    expect(next).not.toHaveBeenCalled()
+    expect(h.runtime.executor.activeCount()).toBe(0)
+    memory = 59.99
+    await step
+    expect(next).toHaveBeenCalledOnce()
+    expect(h.runtime.executor.activeCount()).toBe(1)
+  } finally { signal.abort(); await step }
+}, 15_000)
 
 it('keeps a third assignment pending, then automatically starts its original assignment in the freed slot', async () => {
   expect(other.tryAcquire('A')).toBe(true)

@@ -93,6 +93,31 @@ it('registers an offline project, then starts it separately without changing the
   expect(server.projects.current).toBe(primary)
 })
 
+it('shows memory admission waits separately from running Workers and removes the warning after recovery', async () => {
+  server.projects = { mode: 'parallel', current: server.setup.accounts!.repository, operation: null, projects: [],
+    globalWorkers: { limit: 4, running: 2, queued: 1, memory: { limitPercent: 60, usedPercent: 62.125, blocked: true } } }
+  await mount()
+  await click('项目')
+  expect(text()).toContain('整机 Worker 已占用 2 / 4，等待名额 1')
+  expect(text()).toContain('整机内存占用 62.1%，新 Worker 启动阈值 60%')
+  expect(text()).toContain('新 Worker 等待内存回落；已运行的任务继续执行')
+  server.projects.globalWorkers!.memory = { limitPercent: 60, usedPercent: 35, blocked: false }
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  await settle()
+  expect(text()).toContain('整机内存占用 35.0%，新 Worker 启动阈值 60%')
+  expect(text()).not.toContain('新 Worker 等待内存回落')
+  expect(server.requests.every(row => row.method === 'GET')).toBe(true)
+})
+
+it('reports unavailable memory checks without suggesting existing tasks were stopped', async () => {
+  server.projects = { mode: 'parallel', current: server.setup.accounts!.repository, operation: null, projects: [],
+    globalWorkers: { limit: 4, running: 2, queued: 1, memory: { limitPercent: 60, usedPercent: null, blocked: true } } }
+  await mount()
+  await click('项目')
+  expect(text()).toContain('整机内存占用 未知，新 Worker 启动阈值 60%')
+  expect(text()).toContain('新 Worker 等待内存检查恢复；已运行的任务继续执行')
+})
+
 const sharedProjects = () => ({
   mode: 'parallel' as const, current: 'owner/first', projects: [], operation: null,
   sharedFeishu: { chatId: 'oc_shared', chatName: '多项目群', repositories: ['owner/first'],
