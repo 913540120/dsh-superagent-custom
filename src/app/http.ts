@@ -171,23 +171,28 @@ function routes(runtime: HttpHost, ctx: Context): Routes {
     'POST projects/switch': async ({ body }) => controllerRequest('POST projects/switch', await body(2048)),
     'POST projects/enable': async ({ body }) => controllerRequest('POST projects/enable', await body(2048)),
     'GET project-workspaces': ({ query }) => {
-      // The primary can hold workspaces from before project isolation. Its own sidebar already uses the native registry.
-      if (!projectManagementEnabled() || !satellitePort(ctx.webServer.port) || !runtime.configured())
+      const primary = ctx.webServer.port === 3082
+      if (!projectManagementEnabled() || !(primary || satellitePort(ctx.webServer.port)) || !runtime.configured())
         throw new RouteError(404, 'Project workspaces require an online managed project instance')
       const { offset, limit } = WorkspacesQuery.parse(query)
       const registry = ctx.workspaceRegistry.list()
-      const page = registry.slice(offset, offset + limit).map(workspace => ({
+      // The primary registry predates isolation and can contain other projects. Filter by this Store's
+      // actual Workers before paging, so foreign paths and empty legacy rows cannot appear in the panel.
+      const candidates = (primary ? registry : registry.slice(offset, offset + limit)).map(workspace => ({
         id: workspace.id, path: workspace.path, title: workspace.title,
         workers: workspace.sessionIds.flatMap(sessionId => {
           const ticketId = ticketOfSession(sessionId)
           return ticketId ? [{ ticketId, sessionId }] : []
         }),
       }))
-      const titles = store.read.workerTitles(page.flatMap(workspace => workspace.workers.map(worker => worker.ticketId)))
+      // workerTitles uses one JSON parameter and primary-key lookup, not a query per workspace/Worker.
+      const titles = store.read.workerTitles([...new Set(candidates.flatMap(workspace => workspace.workers.map(worker => worker.ticketId)))])
+      const owned = primary ? candidates.filter(workspace => workspace.workers.some(worker => titles.has(worker.ticketId))) : candidates
+      const page = primary ? owned.slice(offset, offset + limit) : owned
       return { items: page.map(({ workers, ...workspace }) => ({ ...workspace, sessions: workers.flatMap(worker => {
         const title = titles.get(worker.ticketId)
         return title === undefined ? [] : [{ ...worker, title }]
-      }) })), next_offset: offset + limit < registry.length ? offset + limit : null }
+      }) })), next_offset: offset + limit < (primary ? owned.length : registry.length) ? offset + limit : null }
     },
     'GET sessions/:id/history': async ({ params, query }) => {
       const ticketId = ticketOfSession(params.id)

@@ -10,7 +10,9 @@ export async function apply(ctx) {
   const label = process.env.FIXTURE_PROJECT
   const folder = join(process.env.HOME, label + '-workspace')
   const title = 'Read ' + label + ' fixture'
-  const sessionId = 'worker-' + (label === 'satellite' ? '2' : '1').repeat(32)
+  // A migrated historical Session can have the same raw ID in two project stores.
+  // Deliberately collide here so browser drafts must be scoped by project, too.
+  const sessionId = 'worker-' + '2'.repeat(32)
   await mkdir(folder, { recursive: true })
   const workspace = await ctx.workspaceRegistry.create(folder)
   await ctx.sessionController.create({ workspaceId: workspace.id, sessionId, agentPreset: 'dsh-superagent-worker' })
@@ -33,15 +35,19 @@ export async function apply(ctx) {
     writeTurn(1, 'Read the ' + label + ' workspace.', 'The **' + label + ' native result** refers to `README.md`.')
     await ctx.sessionPersistence.flush()
   }
-  await writeFile(join(process.env.HOME, label + '-seed.json'), JSON.stringify({ sessionId, workspaceId: workspace.id, title }))
-  if (label === 'satellite') {
-    const gate = join(process.env.HOME, 'publish-followup')
-    const send = stat => {
-      if (!stat.ino) return
-      unwatchFile(gate, send)
-      writeTurn(2, 'Read the second line.', 'The **satellite live update** belongs to the same Worker.')
-    }
-    watchFile(gate, { interval: 100, persistent: false }, send)
-    ctx.effect(() => () => unwatchFile(gate, send))
+  await writeFile(join(process.env.HOME, label + '-seed.json'), JSON.stringify({
+    sessionId, workspaceId: workspace.id, title, pid: process.pid,
+  }))
+  // These are offline fixture events, not an assertion that a model or Worker ran.
+  const gate = join(process.env.HOME, 'publish-followup-' + label)
+  const receipt = join(process.env.HOME, 'followup-' + label + '.json')
+  const send = async stat => {
+    if (!stat.ino) return
+    unwatchFile(gate, send)
+    writeTurn(2, 'Read the second line.', 'The **' + label + ' live update** belongs to the same Worker.')
+    await ctx.sessionPersistence.flush()
+    await writeFile(receipt, JSON.stringify({ sessionId, pid: process.pid, turn: 2 }))
   }
+  watchFile(gate, { interval: 100, persistent: false }, send)
+  ctx.effect(() => () => unwatchFile(gate, send))
 }

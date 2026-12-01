@@ -35,17 +35,22 @@ async function view(index: number) {
   await click(buttons[index]!)
 }
 
-it('links the selected satellite workspace to its own ticket and native worker; returning to the primary releases the slot', async () => {
+it('keeps primary and satellite workspaces in the shell and opens their own native workers without changing documents', async () => {
   projects()
-  server.projectWorkspaces = (id, offset) => offset ? page('Archive') : page(id === '2' ? 'TFT' : 'Play', 30)
+  server.projectWorkspaces = (id, offset) => offset ? page('Archive') : page(id === '2' ? 'TFT' : id === '3' ? 'Play' : 'Primary', 30)
   await mount(undefined, { registerWorkspaceSidebar })
-  expect(sidebar()).toBeNull()
+  expect(sidebar()?.textContent).toContain('/work/Primary')
   await view(1)
   expect(sidebar()?.textContent).toContain('/work/TFT')
   await click(sidebar()!.querySelector('summary')!)
   expect(find('TFT task').getAttribute('href')).toBe('/orchestrator/native/2/#superagent-worker=t1&session=worker-t1')
+  await click('TFT task')
+  const native = document.querySelector<HTMLIFrameElement>('iframe[data-project-id="2"]')!
+  expect(native.getAttribute('src')).toBe('/orchestrator/native/2/?superagent-embed=2')
   expect(server.opened).toEqual([])
   await click('查看工单 · TFT task')
+  expect(document.querySelector('iframe[data-project-id="2"]')).toBe(native)
+  expect(native.closest('section')!.hidden).toBe(true)
   expect(server.requests).toContainEqual({ method: 'GET', path: 'tickets/t1', projectId: '2' })
   await click('下一页')
   expect(sidebar()?.textContent).toContain('/work/Archive')
@@ -54,8 +59,9 @@ it('links the selected satellite workspace to its own ticket and native worker; 
   expect(find('Play task').getAttribute('href')).toBe('/orchestrator/native/3/#superagent-worker=t1&session=worker-t1')
   expect(sidebar()?.textContent).not.toContain('Archive')
   await view(0)
-  expect(sidebar()).toBeNull()
-  expect(server.requests.filter(row => row.path.startsWith('project-workspaces')).every(row => row.projectId)).toBe(true)
+  expect(sidebar()?.textContent).toContain('/work/Primary')
+  expect(server.requests.filter(row => row.path.startsWith('project-workspaces')).map(row => row.projectId))
+    .toEqual(expect.arrayContaining([undefined, '2', '3']))
   expect(server.requests.every(row => row.method === 'GET')).toBe(true)
 })
 

@@ -5,7 +5,7 @@ import type { SidebarSectionOwnerProps } from '@deepseek-ai/dsh-client-ui-sideba
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
 import { usePanel, usePanelData } from './provider.tsx'
-import type { T } from './text.ts'
+import { errorText, type T } from './text.ts'
 import { nativeSessionHref } from './native-session.tsx'
 
 type AttachSidebar = (target: HTMLDivElement | null) => void
@@ -32,7 +32,8 @@ export function ProjectWorkspaceSidebar() {
 }
 
 function WorkspacePage({ offset, setOffset }: { offset: number; setOffset: (value: number) => void }) {
-  const { t, call, navigate, projectId } = usePanel()
+  const { t, call, navigate, projectId, conversationProjectId, openSession, embeddedSessions, notify } = usePanel()
+  const sessionProjectId = conversationProjectId ?? projectId
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET project-workspaces', { query: { offset, limit: PAGE_SIZE } }),
     [call, offset], 15_000)
@@ -54,7 +55,12 @@ function WorkspacePage({ offset, setOffset }: { offset: number; setOffset: (valu
       <div className="dt-workspace-path" title={workspace.path}>{workspace.path}</div>
       {workspace.sessions.length ? <ul>{workspace.sessions.map(session => <li key={session.sessionId}>
         <a className="dt-workspace-session" title={session.title}
-          href={nativeSessionHref(projectId!, session.sessionId, session.ticketId)}>
+          href={sessionProjectId ? nativeSessionHref(sessionProjectId, session.sessionId, session.ticketId) : '#'}
+          onClick={event => {
+            if (!embeddedSessions || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return
+            event.preventDefault()
+            void openSession(session.sessionId, session.ticketId).catch(error => notify(errorText(error)))
+          }}>
           <Icon name="session" size={14} /><span>{session.title}</span>
         </a>
         <Button size="sm" title={t('openTicket')} aria-label={t('workspaceOpenTicket', { title: session.title })}

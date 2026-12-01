@@ -12,7 +12,9 @@ export interface PanelContext {
   navigate: (route: Route, replace?: boolean) => void
   back: () => void
   backLabel: string
-  openSession: (sessionId: string) => Promise<void>
+  openSession: (sessionId: string, ticketId?: string) => Promise<void>
+  embeddedSessions: boolean
+  conversationProjectId?: string | undefined
   notify: (text: string) => void
   restart: () => void
   projectId?: string | undefined
@@ -73,9 +75,10 @@ function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => vo
 }
 const stay = () => {}
 const noSession = async () => {}
-export function PanelProvider({ t, interval = 5000, openSession = noSession, projectId, viewProject = stay, navigate = stay, back = stay, backLabel = '', children }: {
-  t: T; interval?: number; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
+export function PanelProvider({ t, interval = 5000, openSession = noSession, embeddedSessions = false, conversationProjectId, projectId, viewProject = stay, navigate = stay, back = stay, backLabel = '', children }: {
+  t: T; interval?: number; openSession?: PanelContext['openSession']; embeddedSessions?: boolean; navigate?: PanelContext['navigate']; back?: () => void
   backLabel?: string; projectId?: string | undefined; viewProject?: PanelContext['viewProject']
+  conversationProjectId?: string | undefined
   children: ReactNode
 }) {
   // Read the current translator via ref so locale changes do not recreate `call` and restart polling.
@@ -98,8 +101,8 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, pro
     const timer = setTimeout(() => setRestarting(undefined), 30_000)
     return () => clearTimeout(timer)
   }, [restarting])
-  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart, projectId, viewProject }),
-    [t, call, navigate, back, backLabel, openSession, notify, restart, projectId, viewProject])
+  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, embeddedSessions, conversationProjectId, notify, restart, projectId, viewProject }),
+    [t, call, navigate, back, backLabel, openSession, embeddedSessions, conversationProjectId, notify, restart, projectId, viewProject])
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>

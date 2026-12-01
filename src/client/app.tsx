@@ -10,6 +10,8 @@ import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './loca
 import { OverviewPage } from './overview.tsx'
 import { ProjectsPage } from './projects.tsx'
 import { WorkspaceSidebarBinding, type RegisterWorkspaceSidebar } from './project-workspaces.tsx'
+import { ProjectConversationFrames, ProjectNavigation, useProjectConversations } from './project-conversations.tsx'
+import type { Project, ProjectList } from '../app/api.ts'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
   type Tab } from './route.ts'
@@ -184,20 +186,41 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
 /** Root panel component managing route history and shared panel state. */
 export function App({ t, openSession, deploymentForm, registerWorkspaceSidebar }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
+  const [catalog, setCatalog] = useState<ProjectList>()
+  const clients = useProjectConversations(t)
   useEffect(() => { remember(location) }, [location])
   // Preserve the last opened settings group across navigation so the Settings tab reopens at it.
   const move = useCallback((next: (current: Location) => Pick<Location, 'route' | 'stack'>) =>
     setLocation(current => ({ ...next(current), group: lastSettingsGroup(current), projectId: current.projectId })), [])
   /** Navigates to `route`; `replace` swaps the current entry (filters, paging) instead of pushing a back step. */
-  const navigate = useCallback((route: Route, replace = false) => move(current => ({ route,
-    stack: replace ? current.stack : [...current.stack, current.route].slice(-20) })), [move])
+  const navigate = (route: Route, replace = false) => { clients.hide(); move(current => ({ route,
+    stack: replace ? current.stack : [...current.stack, current.route].slice(-20) })) }
   const back = useCallback(() => move(current => ({ route: current.stack.at(-1) ?? HOME, stack: current.stack.slice(0, -1) })), [move])
   const openTab = useCallback((tab: Tab) => move(current => ({ stack: [], route: tab === 'settings'
     ? settingsRoute(lastSettingsGroup(current)) : { page: tab, id: undefined } })), [move])
-  const viewProject = useCallback((projectId: string | undefined, route: Route) => setLocation({ projectId, route, stack: [] }), [])
-  return <PanelProvider key={location.projectId ?? 'primary'} projectId={location.projectId} viewProject={viewProject}
-    t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
-    {location.projectId && registerWorkspaceSidebar && <WorkspaceSidebarBinding register={registerWorkspaceSidebar} />}
-    <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
-  </PanelProvider>
+  const viewProject = (projectId: string | undefined, route: Route) => {
+    clients.hide(); setLocation({ projectId, route, stack: [] })
+  }
+  const select = (project: Project) => {
+    setLocation({ projectId: project.runtime?.primary ? undefined : project.repositoryId, route: HOME, stack: [] })
+    clients.select(project.repositoryId)
+  }
+  const selected = catalog?.projects.find(project => location.projectId ? project.repositoryId === location.projectId : project.runtime?.primary)
+  const embedded = catalog?.mode === 'parallel' && !!selected
+  const open = async (sessionId: string, ticketId?: string) => {
+    if (embedded) await clients.open(selected!, sessionId, ticketId)
+    else await openSession(sessionId)
+  }
+  return <div className="dt-project-shell">
+    <PanelProvider key={location.projectId ?? 'primary'} projectId={location.projectId} viewProject={viewProject}
+      t={t} openSession={open} embeddedSessions={embedded} conversationProjectId={selected?.repositoryId} navigate={navigate} back={back}
+      backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
+      <ProjectNavigation catalog={catalog} onCatalog={setCatalog} onSelect={select} clients={clients} />
+      {(location.projectId || embedded) && registerWorkspaceSidebar && <WorkspaceSidebarBinding register={registerWorkspaceSidebar} />}
+      <div className="dt-project-panel" hidden={!!clients.active}>
+        <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
+      </div>
+    </PanelProvider>
+    <ProjectConversationFrames clients={clients} t={t} />
+  </div>
 }

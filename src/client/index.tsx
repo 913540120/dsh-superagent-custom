@@ -15,6 +15,7 @@ import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
 import { ProjectWorkspaceSlot, type RegisterWorkspaceSidebar } from './project-workspaces.tsx'
 import { NativeReturn, NativeSessionLaunch, nativeProjectId, type NativeHost } from './native-session.tsx'
+import { NativeEmbeddedSession, nativeEmbedProject } from './native-embed.tsx'
 import { HOME, initialLocation, remember } from './route.ts'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
@@ -58,6 +59,12 @@ export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace', 'workspaces
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
+  const embeddedId = nativeEmbedProject()
+  if (embeddedId) {
+    ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id: ENTRY, locale: NS },
+      () => <NativeEmbeddedSession host={ctx} projectId={embeddedId} t={t} />))
+    return
+  }
   const nativeId = nativeProjectId(window.location.pathname)
   if (nativeId) {
     ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id: ENTRY, locale: NS },

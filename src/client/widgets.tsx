@@ -92,12 +92,12 @@ export function ConfirmButton({ label, title, message, onConfirm, variant = 'gho
 export function SessionButton({ sessionId, ticketId, label, variant = 'ghost' }: {
   sessionId: string | undefined; ticketId?: string; label?: string; variant?: 'ghost' | 'outline'
 }) {
-  const { t, projectId, openSession, notify } = usePanel()
+  const { t, projectId, openSession, embeddedSessions, notify } = usePanel()
   const icon = <Icon name="session" size={14} />
-  if (projectId && sessionId) return <a className={`dt-btn dt-btn-${variant} dt-btn-sm`}
+  if (projectId && sessionId && !embeddedSessions) return <a className={`dt-btn dt-btn-${variant} dt-btn-sm`}
     href={nativeSessionHref(projectId, sessionId, ticketId)}><span className="dt-btn-icon">{icon}</span>{label ?? t('openSession')}</a>
   return <Button variant={variant} size="sm" disabled={!sessionId} icon={icon}
-    onClick={() => { if (sessionId) openSession(sessionId).catch(error => notify(errorText(error))) }}>{label ?? t('openSession')}</Button>
+    onClick={() => { if (sessionId) openSession(sessionId, ticketId).catch(error => notify(errorText(error))) }}>{label ?? t('openSession')}</Button>
 }
 export function ExternalLink({ href, children, icon = 'external' }: { href: string; children: ReactNode; icon?: IconName }) {
   return <a className="dt-inline-link dt-icon-link" href={href} {...external}><Icon name={icon} size={13} />{children}</a>

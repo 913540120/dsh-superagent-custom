@@ -37,12 +37,15 @@ it('opens a cookie-authenticated native index and a live duplex mux on the origi
   vi.stubEnv('DSH_SUPERAGENT_MANAGED_PROJECTS', '1')
   const seen: { path: string; headers: IncomingHttpHeaders }[] = []
   let allowSatellite = true
+  let html = 'native root'
+  let csp: string | undefined
   const target = createServer((req, res) => {
     seen.push({ path: req.url!, headers: req.headers })
     if (!allowSatellite || req.headers.host !== host || req.headers.cookie !== cookie) { res.writeHead(401).end(); return }
     if (req.method === 'POST' && req.url === '/api') { req.pipe(res); return }
     res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'unexpected=wrong',
-      'cache-control': 'public, max-age=31536000, immutable' }).end('native root')
+      ...csp ? { 'content-security-policy': csp } : {},
+      'cache-control': 'public, max-age=31536000, immutable' }).end(html)
   })
   target.on('upgrade', (req, socket) => {
     seen.push({ path: req.url!, headers: req.headers })
@@ -76,7 +79,8 @@ it('opens a cookie-authenticated native index and a live duplex mux on the origi
     const lookup = vi.spyOn(controller, 'controllerProject').mockResolvedValue(project)
     const port = await listen(primary, 0)
     for (const path of [root + '?token=sensitive', root + 'orchestrator/api/state', root + 'connect', root + '/api',
-      root + 'assets/%2e%2e/file', root + 'assets/%252e%252e/file', root + 'api%2fother', root + 'file:///sample']) {
+      root + 'assets/%2e%2e/file', root + 'assets/%252e%252e/file', root + 'api%2fother', root + 'file:///sample',
+      root + '?superagent-embed=43', root + '?superagent-embed=42&superagent-embed=42', root + 'api?superagent-embed=42']) {
       expect((await call(port, path)).status, path).toBe(404)
     }
     expect((await call(port, root, { cookie: 'unrelated=1' })).status).toBe(401)
@@ -92,6 +96,31 @@ it('opens a cookie-authenticated native index and a live duplex mux on the origi
     expect(seen[0]).toMatchObject({ path: '/', headers: { host, cookie } })
     expect(seen[0]!.headers.authorization).toBeUndefined()
     expect(result.headers['cache-control']).toContain('no-store')
+    html = '<!doctype html><html><head><script type="module" src="./assets/native.js"></script></head><body>native</body></html>'
+    csp = "default-src 'self'; script-src 'self'; frame-ancestors 'self'"
+    const embed = await call(port, root + '?superagent-embed=42')
+    expect(embed.status).toBe(200)
+    expect(embed.text).toContain('<head><script src="./assets/superagent-embed.js"></script><script type="module"')
+    expect(embed.headers['content-security-policy']).toBe(csp)
+    expect(embed.headers['cache-control']).toContain('no-store')
+    expect((await call(port, root)).text).toBe(html) // Standalone native deep links remain untouched.
+    const countBeforeBootstrap = seen.length
+    const bootstrap = await call(port, root + 'assets/superagent-embed.js')
+    expect(bootstrap.status).toBe(200)
+    expect(bootstrap.headers['content-type']).toContain('text/javascript')
+    expect(bootstrap.text).toContain('__dshSuperagentStorageProject')
+    expect(seen).toHaveLength(countBeforeBootstrap)
+    lookup.mockResolvedValueOnce({ ...project, runtime: { ...project.runtime, primary: true, port: 3082 } })
+    expect((await call(port, root + 'assets/superagent-embed.js')).status).toBe(200)
+    expect((await call(port, root + 'assets/superagent-embed.js', { cookie: 'unrelated=1' })).status).toBe(401)
+    csp = "default-src 'none'"
+    expect((await call(port, root + '?superagent-embed=42')).status).toBe(503)
+    csp = undefined
+    html = '<html><head><meta http-equiv="Content-Security-Policy" content="script-src none"></head></html>'
+    expect((await call(port, root + '?superagent-embed=42')).status).toBe(503)
+    html = '<html><head></head><body>' + 'x'.repeat(2 * 1024 * 1024) + '</body></html>'
+    expect((await call(port, root + '?superagent-embed=42')).status).toBe(503)
+    html = 'native root'
     expect((await call(port, root + 'plugins/??example/client.js&rev=0')).headers['cache-control']).toContain('immutable')
     expect((await call(port, root + 'api', { 'content-type': 'application/json' }, '{"client":"RPC"}')).text).toBe('{"client":"RPC"}')
     expect((await call(port, root + 'open-in-app/apps')).status).toBe(200)
