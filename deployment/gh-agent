@@ -1,2 +1,5 @@
 #!/bin/sh
+if [ -x /opt/superagent/toolchain/bin/gh ]; then
+  GH_CONFIG_DIR="$HOME/.config/gh-agent" exec /opt/superagent/toolchain/bin/gh "$@"
+fi
 GH_CONFIG_DIR="$HOME/.config/gh-agent" exec /usr/bin/gh "$@"
